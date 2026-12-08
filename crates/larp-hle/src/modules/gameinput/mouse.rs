@@ -1405,6 +1405,25 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
 }
 
+/// The keys the F10 Controls tab's "Default:" hint names for a row: those of
+/// the Classic PC layout, which is the default profile and what Reset
+/// restores. Not `default_text`: that holds the built-in keys `format_binding`
+/// shows when `controls.ini` does not set the row, as under Modern PC (#4199).
+pub(crate) fn default_binding_text(control_key: &str) -> String {
+    let classic = CLASSIC_PRESET.iter().find(|&&(key, _)| key == control_key);
+    let raw = match classic {
+        Some(&(_, text)) => text,
+        None => CONTROLS
+            .iter()
+            .find(|m| m.key == control_key)
+            .map_or("none", |m| m.default_text),
+    };
+    raw.split(',')
+        .map(|part| parse_vk(part.trim()).map_or_else(|| part.trim().to_owned(), vk_name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
     let meta = CONTROLS
         .iter()
@@ -3726,6 +3745,42 @@ mod tests {
             let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
             assert!(m.about.contains("restart"), "{key}: {}", m.about);
+        }
+    }
+
+    /// F10's "Default:" hint names the Classic PC keys, the default profile,
+    /// not the built-in Modern PC ones in `default_text` (#4199).
+    #[test]
+    fn default_hints_name_the_classic_pc_keys() {
+        for (key, shown) in [
+            ("sprint", "Space"),
+            ("jump", "B"),
+            ("reload", "Ctrl"),
+            ("crouch", "Shift"),
+            ("interact", "none"),
+            ("cover", "Q, Mouse3"),
+            ("walk", "G"),
+            ("headlights", "H"),
+            ("flight_pitch_down", "Num8, I"),
+        ] {
+            assert_eq!(default_binding_text(key), shown, "{key}");
+        }
+        // Every row's hint names the keys that Reset (the Classic PC layout) binds.
+        let (mut text, mut entries) = (String::new(), HashMap::new());
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        let vks = |t: &str| {
+            t.split(',')
+                .filter_map(|p| parse_vk(p.trim()))
+                .collect::<Vec<_>>()
+        };
+        for m in CONTROLS {
+            let after_reset = entries.get(m.key).map_or(m.default_text, String::as_str);
+            assert_eq!(
+                vks(&default_binding_text(m.key)),
+                vks(after_reset),
+                "{}",
+                m.key
+            );
         }
     }
 
