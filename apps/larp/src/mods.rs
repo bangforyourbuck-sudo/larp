@@ -178,10 +178,45 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
+/// #3757: the frame generation backend a card of `arch` defaults to when the
+/// user has not named one. On Blackwell (RTX 50) Streamline's Reflex sleep
+/// leaves real headroom where larp's own NGX path pins the GPU, so Streamline
+/// is the default — but only when the user did not name a backend
+/// (`backend_named`) and Streamline's files are found (`streamline_found`).
+/// A named backend and every other card keep the NGX path.
+fn default_backend(arch: larp_hle::mfg::Arch, backend_named: bool, streamline_found: bool) -> bool {
+    !backend_named && matches!(arch, larp_hle::mfg::Arch::Blackwell) && streamline_found
+}
+
+/// Applies [`default_backend`]: on a Blackwell card that has Streamline's
+/// files, pick the Streamline backend for frame generation without
+/// `LARP_FG_BACKEND` (`larp_hle::slfg::prefer`). Runs before the MFG
+/// Unlocker's own loading; a named backend or a missing runtime leaves the
+/// NGX path in place.
+fn default_fg_backend() {
+    let backend_named =
+        std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let arch = larp_hle::mfg::arch();
+    // A named backend or a non-Blackwell card: nothing to do, without the
+    // folder probing of find_runtime.
+    if backend_named || !matches!(arch, larp_hle::mfg::Arch::Blackwell) {
+        return;
+    }
+    let streamline_found = larp_hle::slfg::find_runtime().is_ok();
+    if default_backend(arch, backend_named, streamline_found) {
+        larp_hle::slfg::prefer();
+        tracing::info!(
+            ?arch,
+            "frame generation: defaulting to the Streamline backend on Blackwell (LARP_FG_BACKEND is not set)"
+        );
+    }
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
 pub fn load_mfg() {
+    default_fg_backend();
     if !mfg_asked() {
         return;
     }
@@ -780,6 +815,40 @@ mod fg_choice_tests {
             && let Some(bin_dir) = exe.parent()
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod default_backend_tests {
+    use super::*;
+    use larp_hle::mfg::Arch;
+
+    /// #3757: the fix — Blackwell, no named backend, Streamline present.
+    #[test]
+    fn blackwell_defaults_to_streamline_when_its_files_are_found() {
+        assert!(default_backend(Arch::Blackwell, false, true));
+    }
+
+    /// A backend the user named (`LARP_FG_BACKEND`) is never replaced.
+    #[test]
+    fn a_named_backend_is_never_replaced() {
+        assert!(!default_backend(Arch::Blackwell, true, true));
+        assert!(!default_backend(Arch::Blackwell, true, false));
+    }
+
+    /// Without Streamline's files the Blackwell card falls back to the NGX path.
+    #[test]
+    fn blackwell_keeps_ngx_when_streamline_is_absent() {
+        assert!(!default_backend(Arch::Blackwell, false, false));
+    }
+
+    /// Every non-Blackwell card keeps the NGX default, with or without Streamline.
+    #[test]
+    fn every_other_card_keeps_the_ngx_default() {
+        for arch in [Arch::Ada, Arch::AmpereTuring, Arch::Other] {
+            assert!(!default_backend(arch, false, true), "{arch:?}");
+            assert!(!default_backend(arch, false, false), "{arch:?}");
         }
     }
 }
