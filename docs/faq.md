@@ -104,3 +104,5 @@ If you can't open the F10 menu, you can reset the saved settings from File Explo
 1. Close the game and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\data\7952987A\`. If you use a custom launcher, check its `LARP_DATA_DIR` or look for the `title` line in `play.log`. The title's data folder is the parent of the `storage` path shown on that line.
 2. Move any existing `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep the `saves\` and `storage\` folders in place.
 3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value comes back, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close the game and put the original files back, replacing any copies created since the reset.
+
+4. This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To get the default keys too, move that file to the backup folder in the same way.
