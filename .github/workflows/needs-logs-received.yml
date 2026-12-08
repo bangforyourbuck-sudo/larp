@@ -1,0 +1,43 @@
+name: Needs-Logs Received
+
+# Issue Triage adds `needs-logs`; Close Stale Needs-Logs Issues closes an issue that keeps it
+# 10 days. Take the label off once the reporter attaches logs, so an issue that got its logs
+# is not closed as "no logs were attached".
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  logs-received:
+    name: Drop needs-logs when the reporter attaches logs
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'needs-logs') &&
+      github.event.comment.user.login == github.event.issue.user.login
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove needs-logs if the comment carries a log
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.comment.body || '';
+            // An uploaded file (the zip-logs archive, play.log, crashes.log) or a log pasted in a
+            // code block. A bare mention such as "where is play.log?" does not count.
+            const hasLog = /user-attachments\/files\/|```[\s\S]{80,}```/i.test(body);
+            if (!hasLog) {
+              core.info('No attached or pasted log in this comment.');
+              return;
+            }
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.issue.number,
+                name: 'needs-logs',
+              });
+            } catch (e) {
+              core.info(`Label removal skipped: ${e.message}`);
+            }
