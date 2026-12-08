@@ -925,7 +925,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("fg_backend", "LARP_FG_BACKEND", fg_backend_menu),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -987,6 +987,41 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+}
+/// The F10 `fg_backend` start option forwarded to `LARP_FG_BACKEND`: the
+/// default `auto` (and an unset choice) forward nothing, so the
+/// default-backend pick in `larp`'s `mods` runs; a F10 `ngx` or `streamline`
+/// stands as named and is persisted to `LARP_FG_BACKEND`, which vetoes that
+/// pick (see `default_backend` in `mods`). The caller only sets the variable
+/// when it is not already in the environment, so a shell `LARP_FG_BACKEND`
+/// still takes precedence over any F10 value.
+fn fg_backend_menu(v: &str) -> Option<&'static str> {
+    match v {
+        "ngx" => Some("ngx"),
+        "streamline" => Some("streamline"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod fg_backend_menu_tests {
+    use super::fg_backend_menu;
+
+    /// The explicit F10 `ngx` and `streamline` choices are persisted and
+    /// forwarded to `LARP_FG_BACKEND`.
+    #[test]
+    fn an_explicit_backend_is_forwarded() {
+        assert_eq!(fg_backend_menu("ngx"), Some("ngx"));
+        assert_eq!(fg_backend_menu("streamline"), Some("streamline"));
+    }
+
+    /// `auto` (the default) and anything else forward nothing, so the
+    /// default-backend pick in `mods` is what runs.
+    #[test]
+    fn auto_or_unset_forwards_nothing() {
+        assert_eq!(fg_backend_menu("auto"), None);
+        assert_eq!(fg_backend_menu(""), None);
+    }
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,

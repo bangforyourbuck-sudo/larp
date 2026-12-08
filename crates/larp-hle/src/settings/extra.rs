@@ -118,7 +118,16 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        // "auto" (index 0, the default) is not kept to the menu file: on a
+        // native-Windows Blackwell card, with DLSS frame generation asked
+        // for and Streamline's files in place, larp then picks the
+        // Streamline backend itself (#3757). "ngx" and "streamline" stand
+        // and are kept, so the pick does not run for them.
+        values: &[
+            ("auto", "Auto"),
+            ("ngx", "look.fg_backend.larp"),
+            ("streamline", "Streamline"),
+        ],
         first: Some("LARP_FG_BACKEND"),
     },
     Start {

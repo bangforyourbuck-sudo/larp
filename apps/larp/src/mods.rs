@@ -178,36 +178,97 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
-/// #3757: the frame generation backend a card of `arch` defaults to when the
-/// user has not named one. On Blackwell (RTX 50) Streamline's Reflex sleep
-/// leaves real headroom where larp's own NGX path pins the GPU, so Streamline
-/// is the default — but only when the user did not name a backend
-/// (`backend_named`) and Streamline's files are found (`streamline_found`).
-/// A named backend and every other card keep the NGX path.
-fn default_backend(arch: larp_hle::mfg::Arch, backend_named: bool, streamline_found: bool) -> bool {
-    !backend_named && matches!(arch, larp_hle::mfg::Arch::Blackwell) && streamline_found
+/// `LARP_FRAME_GENERATION` (the multiplier) and `LARP_FRAME_GENERATOR`
+/// (what generates the frames): DLSS frame generation is requested when the
+/// multiplier is non-zero and the generator is DLSS. FSR, MVFG and DittoSR
+/// pace their own frames (not through larp's NGX/Streamline DLSS-G path) and
+/// are left as they were.
+fn dlss_fg_requested(count: &str, generator: &str) -> bool {
+    fg_is_on(count) && generator_is_dlss(generator)
 }
 
-/// Applies [`default_backend`]: on a Blackwell card that has Streamline's
-/// files, pick the Streamline backend for frame generation without
-/// `LARP_FG_BACKEND` (`larp_hle::slfg::prefer`). Runs before the MFG
-/// Unlocker's own loading; a named backend or a missing runtime leaves the
-/// NGX path in place.
+/// The `LARP_FRAME_GENERATION` value (`2x`..`6x`, or `1`..`6`) is a
+/// non-zero multiplier; `0`, `off` and empty are off.
+fn fg_is_on(count: &str) -> bool {
+    let t = count.trim().to_ascii_lowercase();
+    let n = match t.as_str() {
+        "off" | "" => 0,
+        s => s.trim_end_matches('x').parse::<i32>().unwrap_or(0),
+    };
+    n >= 1
+}
+
+/// `LARP_FRAME_GENERATOR` is DLSS: `dlss`/`1`, or unset (the default, DLSS
+/// where it can generate). FSR (`fsr`/`2`), MVFG (`mvfg`/`3`) and DittoSR
+/// (`ditto`/`4`) are the other generators.
+fn generator_is_dlss(generator: &str) -> bool {
+    match generator.trim().to_ascii_lowercase().as_str() {
+        "" | "dlss" | "1" => true,
+        _ => false,
+    }
+}
+
+/// The single verdict of #3757's default: pick larp's own Streamline backend
+/// for DLSS frame generation instead of the NGX path — and only when no
+/// backend is named (`backend_named`: `LARP_FG_BACKEND`, the shell's or the
+/// one a F10 `fg_backend` persists), on native Windows (`on_wine` false),
+/// with DLSS frame generation actually requested (`dlss_fg`), Streamline's
+/// files found (`streamline_found`), and the card is Blackwell (`arch`,
+/// whose NGX path leaves Reflex sleeping ~0 ms while Streamline's leaves real
+/// headroom; every other card keeps the NGX default). This is the only place
+/// the card class is judged; [`default_fg_backend`] walks the cheap guards
+/// first (deferring the I/O) and supplies these inputs.
+fn default_backend(
+    backend_named: bool,
+    on_wine: bool,
+    dlss_fg: bool,
+    streamline_found: bool,
+    arch: larp_hle::mfg::Arch,
+) -> bool {
+    !backend_named
+        && !on_wine
+        && dlss_fg
+        && streamline_found
+        && matches!(arch, larp_hle::mfg::Arch::Blackwell)
+}
+
+/// Applies [`default_backend`]: where it holds, pick the Streamline backend
+/// for frame generation without a named one (`larp_hle::slfg::prefer`). Runs
+/// before the MFG Unlocker's own loading.
+///
+/// The guards are walked cheap-to-costly, so the I/O of the card probe
+/// (`larp_hle::mfg::arch`, a DXGI enumeration) and of `find_runtime`'s folder
+/// probing is reached only when every cheaper guard passed. A named backend
+/// (the shell's `LARP_FG_BACKEND`, or a F10-persisted `ngx` that `run`'s start
+/// options already forwarded there), Wine / Proton, or frame generation not
+/// requested by DLSS each stop the walk before any filesystem or adapter I/O;
+/// only then are Streamline's files probed and the card class asked.
 fn default_fg_backend() {
     let backend_named =
         std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    let arch = larp_hle::mfg::arch();
-    // A named backend or a non-Blackwell card: nothing to do, without the
-    // folder probing of find_runtime.
-    if backend_named || !matches!(arch, larp_hle::mfg::Arch::Blackwell) {
+    let on_wine = larp_gpu::on_wine();
+    let dlss_fg = dlss_fg_requested(
+        std::env::var("LARP_FRAME_GENERATION").as_deref().unwrap_or(""),
+        std::env::var("LARP_FRAME_GENERATOR").as_deref().unwrap_or(""),
+    );
+    // The cheap guards: no backend named, native Windows, DLSS frame
+    // generation requested. None does filesystem or adapter I/O, so they
+    // short-circuit the two costly probes below.
+    if backend_named || on_wine || !dlss_fg {
         return;
     }
-    let streamline_found = larp_hle::slfg::find_runtime().is_ok();
-    if default_backend(arch, backend_named, streamline_found) {
+    // Streamline's files are probed only now that the cheap guards passed.
+    let Ok(streamline) = larp_hle::slfg::find_runtime() else {
+        return;
+    };
+    // The card class is the last thing asked.
+    let arch = larp_hle::mfg::arch();
+    if default_backend(backend_named, on_wine, dlss_fg, true, arch) {
         larp_hle::slfg::prefer();
         tracing::info!(
             ?arch,
-            "frame generation: defaulting to the Streamline backend on Blackwell (LARP_FG_BACKEND is not set)"
+            streamline = %streamline.display(),
+            "frame generation: defaulting to the Streamline backend on Blackwell (LARP_FG_BACKEND is not set, DLSS frame generation requested)"
         );
     }
 }
@@ -824,31 +885,94 @@ mod default_backend_tests {
     use super::*;
     use larp_hle::mfg::Arch;
 
-    /// #3757: the fix — Blackwell, no named backend, Streamline present.
+    /// #3757: the fix — native-Windows Blackwell, DLSS frame generation
+    /// requested, Streamline present, nothing named: Streamline is picked.
     #[test]
-    fn blackwell_defaults_to_streamline_when_its_files_are_found() {
-        assert!(default_backend(Arch::Blackwell, false, true));
+    fn blackwell_defaults_to_streamline_when_all_guards_pass() {
+        assert!(default_backend(false, false, true, true, Arch::Blackwell));
     }
 
-    /// A backend the user named (`LARP_FG_BACKEND`) is never replaced.
+    /// A named backend vetoes the pick on its own, leaving the backend as it
+    /// was even on a Blackwell card with Streamline in place. `LARP_FG_BACKEND`
+    /// set in the shell is such a named backend (it takes precedence, so a F10
+    /// value is not forwarded over it), as is a F10 `fg_backend=ngx` that the
+    /// start options persisted to `LARP_FG_BACKEND`: either stands and the pick
+    /// does not run.
     #[test]
-    fn a_named_backend_is_never_replaced() {
-        assert!(!default_backend(Arch::Blackwell, true, true));
-        assert!(!default_backend(Arch::Blackwell, true, false));
+    fn a_named_backend_vetoes_the_pick() {
+        assert!(!default_backend(true, false, true, true, Arch::Blackwell));
     }
 
-    /// Without Streamline's files the Blackwell card falls back to the NGX path.
+    /// Wine / Proton: the Streamline backend is not wired there, so the pick
+    /// does not run.
     #[test]
-    fn blackwell_keeps_ngx_when_streamline_is_absent() {
-        assert!(!default_backend(Arch::Blackwell, false, false));
+    fn wine_vetoes_the_pick() {
+        assert!(!default_backend(false, true, true, true, Arch::Blackwell));
     }
 
-    /// Every non-Blackwell card keeps the NGX default, with or without Streamline.
+    /// Frame generation not requested by DLSS (off, or a non-DLSS generator):
+    /// the pick does not run.
+    #[test]
+    fn frame_generation_not_requested_vetoes_the_pick() {
+        assert!(!default_backend(false, false, false, true, Arch::Blackwell));
+    }
+
+    /// Without Streamline's files the Blackwell card keeps the NGX path.
+    #[test]
+    fn missing_streamline_files_veto_the_pick() {
+        assert!(!default_backend(false, false, true, false, Arch::Blackwell));
+    }
+
+    /// Every non-Blackwell card keeps the NGX default, even with Streamline in
+    /// place and everything else passing.
     #[test]
     fn every_other_card_keeps_the_ngx_default() {
         for arch in [Arch::Ada, Arch::AmpereTuring, Arch::Other] {
-            assert!(!default_backend(arch, false, true), "{arch:?}");
-            assert!(!default_backend(arch, false, false), "{arch:?}");
+            assert!(!default_backend(false, false, true, true, arch), "{arch:?}");
+        }
+        assert!(default_backend(false, false, true, true, Arch::Blackwell));
+    }
+
+    /// DLSS frame generation is requested only when the multiplier is on and
+    /// the generator is DLSS; a non-DLSS generator (FSR / MVFG / DittoSR) or
+    /// an off multiplier is not.
+    #[test]
+    fn dlss_fg_requested_is_the_multiplier_and_generator_together() {
+        // On + DLSS (named, or the default when unset).
+        assert!(dlss_fg_requested("3x", "dlss"));
+        assert!(dlss_fg_requested("3", "dlss"));
+        assert!(dlss_fg_requested("3x", ""));
+        assert!(dlss_fg_requested("3x", "1"));
+        // Off (no multiplier) keeps it off, even for DLSS.
+        assert!(!dlss_fg_requested("off", "dlss"));
+        assert!(!dlss_fg_requested("0", ""));
+        assert!(!dlss_fg_requested("", "dlss"));
+        // A non-DLSS generator is not DLSS frame generation, even when on.
+        for generator in ["fsr", "2", "mvfg", "3", "ditto", "4"] {
+            assert!(!dlss_fg_requested("3x", generator), "generator {generator:?}");
+        }
+    }
+
+    /// The multiplier parse: `2x`..`6x` and `1`..`6` are on; `0`, `off` and
+    /// empty are off.
+    #[test]
+    fn fg_is_on_reads_the_multiplier() {
+        for on in ["1", "2", "3x", "4", "5x", "6"] {
+            assert!(fg_is_on(on), "{on:?}");
+        }
+        for off in ["", "0", "off", "OFF"] {
+            assert!(!fg_is_on(off), "{off:?}");
+        }
+    }
+
+    /// The generator is DLSS only when it is `dlss` / `1` or left unset.
+    #[test]
+    fn generator_is_dlss_only_for_dlss_or_unset() {
+        for dlss in ["", "dlss", "DLSS", "1"] {
+            assert!(generator_is_dlss(dlss), "{dlss:?}");
+        }
+        for other in ["fsr", "2", "mvfg", "3", "ditto", "4"] {
+            assert!(!generator_is_dlss(other), "{other:?}");
         }
     }
 }

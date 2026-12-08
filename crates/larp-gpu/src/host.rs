@@ -3145,8 +3145,12 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
+        // Streamline is in on explicit `LARP_FG_BACKEND=streamline` — or, on
+        // a native-Windows Blackwell card with DLSS frame generation asked
+        // for and Streamline's files in place, when the backend is left
+        // unset, the default larp picks up front (#3757; `larp`'s `mods`,
+        // before the device is made). `LARP_FG_BACKEND=ngx`, a F10 `fg_backend`
+        // set to `ngx`, Wine / Proton, or the files missing leave it out.
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
@@ -14267,7 +14271,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
