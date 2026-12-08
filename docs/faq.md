@@ -94,3 +94,13 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+
+---
+
+### 13. How do I reset LarpCity settings on Windows without losing my saves?
+
+If you can't open the F10 menu, you can reset the saved settings from File Explorer.
+
+1. Close the game and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\data\7952987A\`. If you use a custom launcher, check its `LARP_DATA_DIR` or look for the `title` line in `play.log`. The title's data folder is the parent of the `storage` path shown on that line.
+2. Move any existing `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep the `saves\` and `storage\` folders in place.
+3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value comes back, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close the game and put the original files back, replacing any copies created since the reset.
