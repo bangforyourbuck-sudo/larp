@@ -178,36 +178,6 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
-/// `LARP_FRAME_GENERATION` (the multiplier) and `LARP_FRAME_GENERATOR`
-/// (what generates the frames): DLSS frame generation is requested when the
-/// multiplier is non-zero and the generator is DLSS. FSR, MVFG and DittoSR
-/// pace their own frames (not through larp's NGX/Streamline DLSS-G path) and
-/// are left as they were.
-fn dlss_fg_requested(count: &str, generator: &str) -> bool {
-    fg_is_on(count) && generator_is_dlss(generator)
-}
-
-/// The `LARP_FRAME_GENERATION` value (`2x`..`6x`, or `1`..`6`) is a
-/// non-zero multiplier; `0`, `off` and empty are off.
-fn fg_is_on(count: &str) -> bool {
-    let t = count.trim().to_ascii_lowercase();
-    let n = match t.as_str() {
-        "off" | "" => 0,
-        s => s.trim_end_matches('x').parse::<i32>().unwrap_or(0),
-    };
-    n >= 1
-}
-
-/// `LARP_FRAME_GENERATOR` is DLSS: `dlss`/`1`, or unset (the default, DLSS
-/// where it can generate). FSR (`fsr`/`2`), MVFG (`mvfg`/`3`) and DittoSR
-/// (`ditto`/`4`) are the other generators.
-fn generator_is_dlss(generator: &str) -> bool {
-    match generator.trim().to_ascii_lowercase().as_str() {
-        "" | "dlss" | "1" => true,
-        _ => false,
-    }
-}
-
 /// The single verdict of #3757's default: pick larp's own Streamline backend
 /// for DLSS frame generation instead of the NGX path — and only when no
 /// backend is named (`backend_named`: `LARP_FG_BACKEND`, the shell's or the
@@ -234,7 +204,10 @@ fn default_backend(
 
 /// Applies [`default_backend`]: where it holds, pick the Streamline backend
 /// for frame generation without a named one (`larp_hle::slfg::prefer`). Runs
-/// before the MFG Unlocker's own loading.
+/// before the MFG Unlocker's own loading. `settings` is the title's settings
+/// file, where the frame generation options' values stand when the
+/// environment leaves them (a F10 change saved there is honoured, as
+/// `larp run`'s own start is).
 ///
 /// The guards are walked cheap-to-costly, so the I/O of the card probe
 /// (`larp_hle::mfg::arch`, a DXGI enumeration) and of `find_runtime`'s folder
@@ -243,14 +216,18 @@ fn default_backend(
 /// options already forwarded there), Wine / Proton, or frame generation not
 /// requested by DLSS each stop the walk before any filesystem or adapter I/O;
 /// only then are Streamline's files probed and the card class asked.
-fn default_fg_backend() {
+fn default_fg_backend(settings: Option<&std::path::Path>) {
     let backend_named =
         std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let on_wine = larp_gpu::on_wine();
-    let dlss_fg = dlss_fg_requested(
-        std::env::var("LARP_FRAME_GENERATION").as_deref().unwrap_or(""),
-        std::env::var("LARP_FRAME_GENERATOR").as_deref().unwrap_or(""),
-    );
+    // The multiplier and the generator, resolved the way the settings menu
+    // resolves them (`larp_hle::settings::frame_generation_effective`): the
+    // environment's values in front of the file's, a value the option does
+    // not take not used. The layer's own DLSS frame generation is requested
+    // only where a non-zero multiplier meets a DLSS (or default) generator —
+    // a saved FSR / MVFG / DittoSR generator, or a value like `7`, does not.
+    let (multiplier, generator) = larp_hle::settings::frame_generation_effective(settings);
+    let dlss_fg = dlss_fg_effective(multiplier, generator);
     // The cheap guards: no backend named, native Windows, DLSS frame
     // generation requested. None does filesystem or adapter I/O, so they
     // short-circuit the two costly probes below.
@@ -273,11 +250,24 @@ fn default_fg_backend() {
     }
 }
 
+/// The layer's own DLSS frame generation is asked for where the multiplier
+/// (the `frame_generation` option's value: 1 to 5, one to five pictures to
+/// each of the title's frames) is non-zero and the generator (the
+/// `frame_generator` option's: 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR) is DLSS or
+/// left at the layer's own default (unset: DLSS where the card has it, else
+/// FSR). A non-DLSS generator paces its own frames, not through larp's
+/// NGX/Streamline DLSS-G path, and so does not ask for it; neither does a
+/// multiplier left off (the default, `None`).
+fn dlss_fg_effective(multiplier: Option<f64>, generator: Option<f64>) -> bool {
+    multiplier.is_some_and(|m| m > 0.0) && generator.is_none_or(|g| g == 1.0)
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
-/// ([`fg_choice`]).
-pub fn load_mfg() {
-    default_fg_backend();
+/// ([`fg_choice`]). `settings` is the title's settings file, where the
+/// frame generation options' values stand when the environment leaves them.
+pub fn load_mfg(settings: Option<&std::path::Path>) {
+    default_fg_backend(settings);
     if !mfg_asked() {
         return;
     }
@@ -517,9 +507,12 @@ pub fn load_mods() {
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded.
-pub fn load_all(host: crate::host_name::Guard) {
-    load_mfg();
+/// module's real name back, when they are loaded. `settings` is the title's
+/// settings file, where the frame generation options' values stand when the
+/// environment leaves them (so a value saved in it is honoured, as `larp
+/// run`'s own start is).
+pub fn load_all(host: crate::host_name::Guard, settings: Option<&std::path::Path>) {
+    load_mfg(settings);
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
@@ -933,46 +926,29 @@ mod default_backend_tests {
         assert!(default_backend(false, false, true, true, Arch::Blackwell));
     }
 
-    /// DLSS frame generation is requested only when the multiplier is on and
-    /// the generator is DLSS; a non-DLSS generator (FSR / MVFG / DittoSR) or
-    /// an off multiplier is not.
+    /// DLSS frame generation is asked for only where the multiplier (the
+    /// `frame_generation` option's value, 1 to 5) is non-zero and the
+    /// generator (the `frame_generator` option's: 1 DLSS, 2 FSR, 3 MVFG,
+    /// 4 DittoSR) is DLSS or left at the layer's own default (unset). A
+    /// non-DLSS generator paces its own frames, not through larp's
+    /// NGX/Streamline DLSS-G path, and a multiplier left off asks for none.
     #[test]
-    fn dlss_fg_requested_is_the_multiplier_and_generator_together() {
-        // On + DLSS (named, or the default when unset).
-        assert!(dlss_fg_requested("3x", "dlss"));
-        assert!(dlss_fg_requested("3", "dlss"));
-        assert!(dlss_fg_requested("3x", ""));
-        assert!(dlss_fg_requested("3x", "1"));
-        // Off (no multiplier) keeps it off, even for DLSS.
-        assert!(!dlss_fg_requested("off", "dlss"));
-        assert!(!dlss_fg_requested("0", ""));
-        assert!(!dlss_fg_requested("", "dlss"));
-        // A non-DLSS generator is not DLSS frame generation, even when on.
-        for generator in ["fsr", "2", "mvfg", "3", "ditto", "4"] {
-            assert!(!dlss_fg_requested("3x", generator), "generator {generator:?}");
-        }
-    }
-
-    /// The multiplier parse: `2x`..`6x` and `1`..`6` are on; `0`, `off` and
-    /// empty are off.
-    #[test]
-    fn fg_is_on_reads_the_multiplier() {
-        for on in ["1", "2", "3x", "4", "5x", "6"] {
-            assert!(fg_is_on(on), "{on:?}");
-        }
-        for off in ["", "0", "off", "OFF"] {
-            assert!(!fg_is_on(off), "{off:?}");
-        }
-    }
-
-    /// The generator is DLSS only when it is `dlss` / `1` or left unset.
-    #[test]
-    fn generator_is_dlss_only_for_dlss_or_unset() {
-        for dlss in ["", "dlss", "DLSS", "1"] {
-            assert!(generator_is_dlss(dlss), "{dlss:?}");
-        }
-        for other in ["fsr", "2", "mvfg", "3", "ditto", "4"] {
-            assert!(!generator_is_dlss(other), "{other:?}");
+    fn dlss_fg_effective_is_the_multiplier_and_generator_together() {
+        // A non-zero multiplier with a DLSS (1) or default (unset) generator.
+        assert!(dlss_fg_effective(Some(2.0), Some(1.0)));
+        assert!(dlss_fg_effective(Some(1.0), None));
+        assert!(dlss_fg_effective(Some(5.0), Some(1.0)));
+        // The multiplier off (the default, `None`) asks for none, even for
+        // DLSS.
+        assert!(!dlss_fg_effective(None, Some(1.0)));
+        assert!(!dlss_fg_effective(None, None));
+        // A non-DLSS generator does not ask for it, even when the
+        // multiplier is on.
+        for generator in [Some(2.0), Some(3.0), Some(4.0)] {
+            assert!(
+                !dlss_fg_effective(Some(3.0), generator),
+                "generator {generator:?}"
+            );
         }
     }
 }

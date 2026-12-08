@@ -484,6 +484,41 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
     value
 }
 
+/// The frame generation options' values for a run, the way [`load`] resolves
+/// them: the environment's, when its variable (`LARP_FRAME_GENERATION` /
+/// `LARP_FRAME_GENERATOR`) is set to a value the option takes, before the
+/// settings file's last `frame_generation` / `frame_generator` line where it
+/// names a choice; `None` where the option is left at its default (off for
+/// the multiplier, the title's own value for the generator). This is the
+/// resolution a F10 change is put through, so a value the menu saved in the
+/// file — and one the environment fixes — decide the layer's frame generation
+/// the way the running title's does: a saved multiplier with a DLSS (or
+/// default) generator asks for it, and a saved generator of FSR / MVFG /
+/// DittoSR, or a value the option does not take, does not. `settings` is the
+/// title's settings file (the one [`load`] reads); `None` (no file) leaves
+/// the options at their defaults with the environment's still in front.
+pub fn frame_generation_effective(settings: Option<&Path>) -> (Option<f64>, Option<f64>) {
+    let effective = |key: &str| -> Option<f64> {
+        let def = SETTINGS.iter().find(|s| s.key == key)?;
+        // The environment's value, when a variable fixes the option (its
+        // number; none where it is unset or names no value the option takes);
+        // then the file's line, where it names a choice (`default` and no
+        // line are the option's own default, `None` here).
+        if let Some((_, value)) = env(def) {
+            return Some(value);
+        }
+        let Some(settings) = settings else {
+            return None;
+        };
+        let Some(text) = read_text(settings).ok() else {
+            return None;
+        };
+        let value = layer_value_in(&text, def.key)?;
+        parse(def, &value).flatten().map(|i| def.choices[i].value)
+    };
+    (effective("frame_generation"), effective("frame_generator"))
+}
+
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
@@ -545,6 +580,127 @@ mod layer_tests {
         for key in LAYER_KEYS {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_generation_effective_tests {
+    use super::{frame_generation_effective, SETTINGS};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// The tests read and write `LARP_FRAME_GENERATION` / `LARP_FRAME_GENERATOR`;
+    /// hold this so two of them do not race over the process environment.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A scratch settings file, one folder per test (cleaned up at the end).
+    fn file(tag: &str, text: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-fg-effective-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn clear_vars() {
+        // SAFETY: this test holds `serial`, so no other test reads or writes
+        // these variables at the same time.
+        unsafe {
+            std::env::remove_var("LARP_FRAME_GENERATION");
+            std::env::remove_var("LARP_FRAME_GENERATOR");
+        }
+    }
+
+    /// A saved F10 value (multiplier and a DLSS generator) is the layer's own
+    /// frame generation: it asks for it.
+    #[test]
+    fn a_saved_dlss_multiplier_and_generator_ask_for_frame_generation() {
+        let _s = serial();
+        clear_vars();
+        let path = file("saved-dlss", "frame_generation = 3x\nframe_generator = dlss\n");
+        assert_eq!(frame_generation_effective(Some(&path)), (Some(2.0), Some(1.0)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The multiplier alone is not DLSS frame generation: the generator is
+    /// left at the layer's default (DLSS where the card has it, else FSR), so
+    /// it does not ask for the layer's own DLSS path.
+    #[test]
+    fn a_saved_multiplier_alone_leaves_the_generator_default() {
+        let _s = serial();
+        clear_vars();
+        let path = file("saved-mult", "frame_generation = 4x\n");
+        assert_eq!(frame_generation_effective(Some(&path)), (Some(3.0), None));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A saved non-DLSS generator (FSR / MVFG / DittoSR) vetoes the layer's
+    /// own DLSS frame generation even with a multiplier on.
+    #[test]
+    fn a_saved_non_dlss_generator_vetoes_it() {
+        let _s = serial();
+        clear_vars();
+        let path = file("saved-fsr", "frame_generation = 3x\nframe_generator = fsr\n");
+        assert_eq!(frame_generation_effective(Some(&path)), (Some(2.0), Some(2.0)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A value the option does not take (`7` is not a multiplier) is ignored,
+    /// as the settings file's reader does: the option is left at its default.
+    #[test]
+    fn an_invalid_value_in_the_file_is_ignored() {
+        let _s = serial();
+        clear_vars();
+        let path = file("invalid", "frame_generation = 7\nframe_generator = fsr\n");
+        // `7` names no multiplier, so the multiplier is `None`; the generator
+        // is a valid FSR, so it stands.
+        assert_eq!(frame_generation_effective(Some(&path)), (None, Some(2.0)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// No settings file: the options are at their defaults, with the
+    /// environment's in front (both cleared here, so both `None`).
+    #[test]
+    fn without_a_file_the_options_are_at_their_defaults() {
+        let _s = serial();
+        clear_vars();
+        assert_eq!(frame_generation_effective(None), (None, None));
+    }
+
+    /// An environment variable wins over the file's value, and an invalid one
+    /// falls back to the file's.
+    #[test]
+    fn the_environment_wins_over_the_file() {
+        let _s = serial();
+        let path = file("env-wins", "frame_generation = 5x\nframe_generator = mvfg\n");
+        // `LARP_FRAME_GENERATION=3x` in front of the file's `5x`; the
+        // generator's variable is unset, so the file's `mvfg` stands.
+        // SAFETY: `serial` is held.
+        unsafe {
+            std::env::set_var("LARP_FRAME_GENERATION", "3x");
+            std::env::remove_var("LARP_FRAME_GENERATOR");
+        }
+        assert_eq!(frame_generation_effective(Some(&path)), (Some(2.0), Some(3.0)));
+        // An invalid variable (`7`) is not used, so the file's `5x` stands.
+        unsafe {
+            std::env::set_var("LARP_FRAME_GENERATION", "7");
+            std::env::remove_var("LARP_FRAME_GENERATOR");
+        }
+        assert_eq!(frame_generation_effective(Some(&path)), (Some(4.0), Some(3.0)));
+        clear_vars();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The two frame generation options are in `SETTINGS` and carry their
+    /// environment variable (the resolver relies on `def.env`).
+    #[test]
+    fn the_frame_generation_options_carry_their_environment_variable() {
+        for key in ["frame_generation", "frame_generator"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+            assert!(def.env.is_some(), "{key} has no environment variable");
         }
     }
 }

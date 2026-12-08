@@ -2550,6 +2550,31 @@ pub(crate) fn asked_count() -> u32 {
     asked()
 }
 
+/// The generator [`ask_generator`] last asked for is the layer's own DLSS
+/// one, or left at the default (DLSS where the card can generate, else FSR):
+/// true. A named FSR / MVFG / DittoSR generator paces its own frames, not
+/// through larp's NGX/Streamline DLSS-G path: false.
+pub(crate) fn generator_is_dlss() -> bool {
+    named_is_dlss(ASKED_GENERATOR.load(Relaxed))
+}
+
+/// [`generator_is_dlss`], by the value `ask_generator` stored.
+fn named_is_dlss(raw: u32) -> bool {
+    matches!(raw, 0 | 1)
+}
+
+#[cfg(test)]
+#[test]
+fn a_named_non_dlss_generator_leaves_the_dlss_path() {
+    // The default (0) takes DLSS where the card can generate, so it stays
+    // on the DLSS path; a named FSR / MVFG / DittoSR generator does not.
+    assert!(named_is_dlss(0));
+    assert!(named_is_dlss(1));
+    for raw in [2, 3, 4] {
+        assert!(!named_is_dlss(raw), "{raw:?}");
+    }
+}
+
 /// A frame's inputs for Streamline's frame generation: the copies of its
 /// depth and motion vectors and what its constants are made of.
 pub(crate) struct ForStreamline {

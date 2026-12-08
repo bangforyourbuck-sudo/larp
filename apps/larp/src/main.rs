@@ -281,7 +281,10 @@ fn main() -> Result<()> {
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
                 advisor::check(heap);
-                mods::load_all(host);
+                // The title's settings file, where the frame generation
+                // options' values stand when the environment leaves them.
+                let settings = run::settings_file(&exe);
+                mods::load_all(host, settings.as_deref());
             }
             run::run(
                 &exe,

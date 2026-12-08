@@ -1003,6 +1003,25 @@ fn fg_backend_menu(v: &str) -> Option<&'static str> {
     }
 }
 
+/// The title's settings file (`<data dir>/<title's 8-hex id>/storage/settings.ini`,
+/// the one the settings menu saves its changes in and [`run`] reads at the
+/// start): `None` where there is no user configuration. The frame
+/// generation options' values there stand when the environment leaves them,
+/// so `mods::load_all` (the default-backend pick before the title starts)
+/// honours them the way the running title does.
+pub fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
+    let cfg = larp_core::Config::load().ok()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    Some(
+        cfg.data_dir
+            .join(format!("{:08X}/storage", title.id))
+            .join("settings.ini"),
+    )
+}
+
 #[cfg(test)]
 mod fg_backend_menu_tests {
     use super::fg_backend_menu;
