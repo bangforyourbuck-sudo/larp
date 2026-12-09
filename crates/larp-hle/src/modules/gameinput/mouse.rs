@@ -1406,12 +1406,17 @@ pub(crate) fn format_binding(control_key: &str) -> String {
 }
 
 /// The keys the F10 Controls tab's "Default:" hint names for a row under
-/// profile `p` (#4199): the keys `p`'s preset binds (Classic PC's layout,
-/// which Reset restores), else the built-in `default_text`, which is what
-/// `format_binding` shows for a row `controls.ini` does not set. Modern PC
-/// and Custom have no preset, so their hints keep the built-in keys.
+/// profile `p` (#4199). Modern PC names the built-in `default_text`, which is
+/// what `format_binding` shows for a row `controls.ini` does not set. Classic
+/// PC and Custom name the Classic PC layout: Reset restores it, and Custom has
+/// no layout of its own (one rebind in F10 turns the default Classic PC into
+/// Custom, and the other rows keep their Classic PC keys).
 pub(crate) fn default_binding_text(p: Profile, control_key: &str) -> String {
-    match p.preset().iter().find(|&&(key, _)| key == control_key) {
+    let layout = match p {
+        Profile::Custom => Profile::Classic,
+        p => p,
+    };
+    match layout.preset().iter().find(|&&(key, _)| key == control_key) {
         Some(&(_, text)) => clean_binding(text).unwrap_or_else(|| text.to_owned()),
         None => CONTROLS
             .iter()
@@ -3746,53 +3751,54 @@ mod tests {
     }
 
     /// F10's "Default:" hint names the active profile's keys (#4199): the
-    /// Classic PC preset's, and under Modern PC and Custom the built-in keys
-    /// in `default_text` that those profiles fall back to.
+    /// Classic PC layout's under Classic PC and Custom, and under Modern PC
+    /// the built-in keys in `default_text` that it falls back to.
     #[test]
     fn default_hints_name_the_active_profiles_keys() {
-        for (key, shown) in [
-            ("sprint", "Space"),
-            ("jump", "B"),
-            ("reload", "Ctrl"),
-            ("crouch", "Shift"),
-            ("interact", "none"),
-            ("cover", "Q, Mouse3"),
-            ("walk", "G"),
-            ("headlights", "H"),
-            ("flight_pitch_down", "Num8, I"),
-        ] {
-            assert_eq!(default_binding_text(Profile::Classic, key), shown, "{key}");
-        }
-        // Modern PC and Custom keep the built-in keys, as the hint named them before.
-        for p in [Profile::Modern, Profile::Custom] {
+        // Classic PC and Custom name the Classic PC keys.
+        for p in [Profile::Classic, Profile::Custom] {
             for (key, shown) in [
-                ("sprint", "Shift"),
-                ("jump", "Space"),
-                ("reload", "R"),
-                ("crouch", "Ctrl"),
-                ("interact", "E"),
-                ("walk", "none"),
-                ("flight_pitch_down", "none"),
+                ("sprint", "Space"),
+                ("jump", "B"),
+                ("reload", "Ctrl"),
+                ("crouch", "Shift"),
+                ("interact", "none"),
+                ("cover", "Q, Mouse3"),
+                ("walk", "G"),
+                ("headlights", "H"),
+                ("flight_pitch_down", "Num8, I"),
             ] {
                 assert_eq!(default_binding_text(p, key), shown, "{p:?} {key}");
             }
-            for m in CONTROLS {
-                assert_eq!(
-                    default_binding_text(p, m.key),
-                    m.default_text,
-                    "{p:?} {}",
-                    m.key
-                );
-            }
         }
-        // Every row's hint names the keys the row has after a new controls.ini
-        // switches to the profile.
+        // Modern PC keeps the built-in keys, as the hint named them before.
+        for (key, shown) in [
+            ("sprint", "Shift"),
+            ("jump", "Space"),
+            ("reload", "R"),
+            ("crouch", "Ctrl"),
+            ("interact", "E"),
+            ("walk", "none"),
+            ("flight_pitch_down", "none"),
+        ] {
+            assert_eq!(default_binding_text(Profile::Modern, key), shown, "{key}");
+        }
+        for m in CONTROLS {
+            assert_eq!(
+                default_binding_text(Profile::Modern, m.key),
+                m.default_text,
+                "{}",
+                m.key
+            );
+        }
         let vks = |t: &str| {
             t.split(',')
                 .filter_map(|part| parse_vk(part.trim()))
                 .collect::<Vec<_>>()
         };
-        for p in Profile::ALL {
+        // Under Classic PC and Modern PC every row's hint names the keys the
+        // row has after a new controls.ini switches to the profile.
+        for p in [Profile::Classic, Profile::Modern] {
             let (mut text, mut entries) = (String::new(), HashMap::new());
             apply_profile_to(&mut text, &mut entries, p);
             for m in CONTROLS {
@@ -3803,6 +3809,29 @@ mod tests {
                     "{p:?} {}",
                     m.key
                 );
+            }
+        }
+        // Custom as F10 makes it: the default Classic PC with one row rebound
+        // the way `rebind_control` does it. Every other row's hint names the
+        // key it kept, and every row's hint names the key Reset restores.
+        let (mut text, mut entries) = (String::new(), HashMap::new());
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        let restored = entries.clone();
+        let jump = CONTROLS.iter().find(|m| m.key == "jump").expect("a row");
+        for &alias in jump.aliases {
+            entries.remove(alias);
+        }
+        entries.insert(jump.key.to_owned(), "J".to_owned());
+        text = upsert_ini_key(&text, jump.key, jump.aliases, "J");
+        apply_profile_to(&mut text, &mut entries, Profile::Custom);
+        assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
+        for m in CONTROLS {
+            let hint = vks(&default_binding_text(Profile::Custom, m.key));
+            let reset = restored.get(m.key).map_or(m.default_text, String::as_str);
+            assert_eq!(hint, vks(reset), "{}: Reset restores {reset}", m.key);
+            if m.key != jump.key {
+                let kept = entries.get(m.key).map_or(m.default_text, String::as_str);
+                assert_eq!(hint, vks(kept), "{}: the row has {kept}", m.key);
             }
         }
     }
