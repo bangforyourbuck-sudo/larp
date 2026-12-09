@@ -198,6 +198,10 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+/// The controller chord for the first-person view, F7's twin (#4398):
+/// View + right-stick click (Create + R3 on PlayStation). Built on View like
+/// the settings menu's chords; LB + RB and L3 + R3 are the title's own.
+pub(crate) const FIRST_PERSON_CHORD: u32 = VIEW | RIGHT_STICK;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -517,6 +521,9 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         {
             held |= menu::TOGGLE;
         }
+        if (pad.buttons & FIRST_PERSON_CHORD) == FIRST_PERSON_CHORD {
+            held |= menu::FIRST_PERSON;
+        }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -621,6 +628,24 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+}
+
+#[cfg(test)]
+#[test]
+fn view_and_right_stick_click_switch_first_person_and_nothing_else_does() {
+    use crate::settings as menu;
+    let poll = |buttons: u32| menu_poll_state(&[Some(PadState { buttons, ..Default::default() }), None, None, None], &[]).0;
+    assert_eq!(poll(VIEW | RIGHT_STICK), menu::FIRST_PERSON);
+    // Either half alone, and the title's own combos, do not.
+    for buttons in [VIEW, RIGHT_STICK, LEFT_STICK | RIGHT_STICK, LEFT_SHOULDER | RIGHT_SHOULDER] {
+        assert_eq!(poll(buttons) & menu::FIRST_PERSON, 0, "{buttons:#x}");
+    }
+    // The settings menu's chords stay the menu's.
+    assert_eq!(poll(VIEW | MENU), menu::TOGGLE);
+    assert_eq!(poll(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW) & (menu::TOGGLE | menu::FIRST_PERSON), menu::TOGGLE);
+    // F7 is unchanged.
+    let f7 = KeyState { virtual_key: 0x76, ..Default::default() };
+    assert_eq!(menu_poll_state(&[None, None, None, None], &[f7]).0, menu::FIRST_PERSON);
 }
 
 #[repr(C)]

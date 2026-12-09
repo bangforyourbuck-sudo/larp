@@ -24,7 +24,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// Not the menu's: F7, or View + R3 on a pad, switches the `first_person`
+/// option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
@@ -488,6 +489,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         change(s, o, Some(usize::from(!crate::firstperson::on())));
         if s.menu.open {
             show(s);
+        } else if let Some(chord) = first_person_chord_swallow(pad_buttons, now) {
+            // The title gets neither the map (View) nor the look behind (R3)
+            // from the chord: its buttons are held back until released.
+            s.menu.swallow = Some(chord);
+            return true;
         }
     }
     if pressed & TOGGLE != 0 {
@@ -534,6 +540,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// The swallow for a first-person switch made with the pad chord, `None`
+/// when the chord's buttons are not all held (the switch came from F7, which
+/// the title keeps getting as before).
+fn first_person_chord_swallow(pad_buttons: u32, now: Instant) -> Option<Swallow> {
+    use crate::modules::gameinput::FIRST_PERSON_CHORD;
+    ((pad_buttons & FIRST_PERSON_CHORD) == FIRST_PERSON_CHORD)
+        .then(|| Swallow::start(0, FIRST_PERSON_CHORD, &[], now))
 }
 
 pub(super) fn close(s: &mut State) {
@@ -1487,6 +1502,33 @@ mod swallow_tests {
         assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
         // If the chord stays held through the 2 s safety cap, input resumes at the cap.
         assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn first_person_pad_chord_is_swallowed_until_both_buttons_release() {
+        use crate::modules::gameinput::FIRST_PERSON_CHORD;
+        const VIEW: u32 = 0x2;
+        const A: u32 = 0x4;
+        const RIGHT_STICK: u32 = 0x2000;
+        assert_eq!(FIRST_PERSON_CHORD, VIEW | RIGHT_STICK);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // F7, or only half of the chord: nothing is held back from the title.
+        assert!(first_person_chord_swallow(0, t0).is_none());
+        assert!(first_person_chord_swallow(VIEW | A, t0).is_none());
+        assert!(first_person_chord_swallow(RIGHT_STICK, t0).is_none());
+        // The chord, with another button held: only the chord's buttons count.
+        let mut sw = first_person_chord_swallow(VIEW | RIGHT_STICK | A, t0);
+        assert!(sw.is_some());
+        assert_eq!(post_close_step(&mut sw, FIRST_PERSON, VIEW | RIGHT_STICK | A, &[], t1), (true, false));
+        // View still down after R3 is let go: the map must not open.
+        assert_eq!(post_close_step(&mut sw, 0, VIEW | A, &[], t1), (true, false));
+        // Both released: the title has its input back, even with A still held.
+        assert_eq!(post_close_step(&mut sw, 0, A, &[], t1), (false, false));
+        assert!(sw.is_none());
+        // Held past the cap: input comes back there.
+        let mut stuck = first_person_chord_swallow(VIEW | RIGHT_STICK, t0);
+        assert_eq!(post_close_step(&mut stuck, 0, VIEW | RIGHT_STICK, &[], t0 + SWALLOW_MAX), (false, true));
     }
 
     #[test]
