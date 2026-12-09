@@ -1003,7 +1003,7 @@ fn fg_backend_menu(v: &str) -> Option<&'static str> {
     }
 }
 
-/// The title's settings file (`<data dir>/<title's 8-hex id>/storage/settings.ini`,
+/// The title's settings file (`<data dir>/<title's 8-hex id>/settings.ini`,
 /// the one the settings menu saves its changes in and [`run`] reads at the
 /// start): `None` where there is no user configuration. The frame
 /// generation options' values there stand when the environment leaves them,
@@ -1015,11 +1015,17 @@ pub fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    Some(
-        cfg.data_dir
-            .join(format!("{:08X}/storage", title.id))
-            .join("settings.ini"),
-    )
+    Some(settings_file_path(&cfg.data_dir, title.id))
+}
+
+/// The title's settings file as a path off the user's data dir:
+/// `<data dir>/<title's 8-hex id>/settings.ini` — the same location the
+/// settings menu saves into ([`menu_choices`]) and the one a running title
+/// keeps its start options in, *not* under a `storage` folder.
+fn settings_file_path(data_dir: &std::path::Path, title_id: u32) -> std::path::PathBuf {
+    data_dir
+        .join(format!("{:08X}", title_id))
+        .join("settings.ini")
 }
 
 #[cfg(test)]
@@ -1040,6 +1046,56 @@ mod fg_backend_menu_tests {
     fn auto_or_unset_forwards_nothing() {
         assert_eq!(fg_backend_menu("auto"), None);
         assert_eq!(fg_backend_menu(""), None);
+    }
+}
+
+#[cfg(test)]
+mod settings_file_path_tests {
+    use super::settings_file_path;
+    use std::path::Path;
+
+    /// The settings file sits directly under the title's id folder in the
+    /// data dir (`<data dir>/<8-hex id>/settings.ini`), beside the saves the
+    /// title keeps there — *not* under a `storage` folder. The settings menu
+    /// ([`menu_choices`]) writes the same file, so the two must agree on the
+    /// location or a saved value is silently missed at the start.
+    #[test]
+    fn it_lives_beside_the_title_id_not_under_storage() {
+        let id = 0x08C51C85;
+        let path = settings_file_path(Path::new("/larp/data"), id);
+        // Pin the components, not the separator spelling.
+        let names = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names.last().map(|s| s.as_str()),
+            Some("settings.ini"),
+            "the file is settings.ini itself"
+        );
+        assert!(
+            !names.iter().any(|n| n == "storage"),
+            "the settings file is not nested under a storage folder"
+        );
+        assert!(
+            names.iter().any(|n| *n == format!("{id:08X}")),
+            "the title's 8-hex id folder is the one it lives in"
+        );
+    }
+
+    /// The 8-hex id folder is zero-padded, so a short id does not drift to a
+    /// shorter folder name that the menu would not recognise.
+    #[test]
+    fn the_title_id_folder_is_zero_padded() {
+        let path = settings_file_path(Path::new("/larp/data"), 0x5);
+        let names = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().any(|n| n == "00000005"),
+            "a 5 id pads to 00000005, not 5"
+        );
     }
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
