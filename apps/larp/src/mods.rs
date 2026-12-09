@@ -204,43 +204,67 @@ fn default_backend(
 
 /// Applies [`default_backend`]: where it holds, pick the Streamline backend
 /// for frame generation without a named one (`larp_hle::slfg::prefer`). Runs
-/// before the MFG Unlocker's own loading. `settings` is the title's settings
-/// file, where the frame generation options' values stand when the
-/// environment leaves them (a F10 change saved there is honoured, as
-/// `larp run`'s own start is).
+/// before the MFG Unlocker's own loading. The settings loader is a lazy
+/// `FnOnce` that gives the title's settings file, where the frame generation
+/// options' values stand when the environment leaves them (a F10 change saved
+/// there is honoured, as `larp run`'s own start is); it is called only after
+/// the cheap guards passed, so a veto costs no read.
 ///
-/// The guards are walked cheap-to-costly, so the I/O of the card probe
-/// (`larp_hle::mfg::arch`, a DXGI enumeration) and of `find_runtime`'s folder
-/// probing is reached only when every cheaper guard passed. A named backend
-/// (the shell's `LARP_FG_BACKEND`, or a F10-persisted `ngx` that `run`'s start
-/// options already forwarded there), Wine / Proton, or frame generation not
-/// requested by DLSS each stop the walk before any filesystem or adapter I/O;
-/// only then are Streamline's files probed and the card class asked.
-fn default_fg_backend(settings: Option<&std::path::Path>) {
+/// The guards are walked cheap-to-costly, so the I/O of the settings read and
+/// of the card probe (`larp_hle::mfg::arch`, a DXGI enumeration) and of
+/// `find_runtime`'s folder probing is reached only when every cheaper guard
+/// passed. A named backend (the shell's `LARP_FG_BACKEND`, or a F10-persisted
+/// `ngx` that `run`'s start options already forwarded there) or Wine / Proton
+/// each stop the walk before the settings file is even resolved; only then is
+/// it read (once, into a snapshot the two options share) and Streamline's
+/// files probed and the card class asked.
+fn default_fg_backend(settings: impl FnOnce() -> Option<std::path::PathBuf>) {
     let backend_named =
         std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    let on_wine = larp_gpu::on_wine();
-    // The multiplier and the generator, resolved the way the settings menu
-    // resolves them (`larp_hle::settings::frame_generation_effective`): the
-    // environment's values in front of the file's, a value the option does
-    // not take not used. The layer's own DLSS frame generation is requested
-    // only where a non-zero multiplier meets a DLSS (or default) generator —
-    // a saved FSR / MVFG / DittoSR generator, or a value like `7`, does not.
-    let (multiplier, generator) = larp_hle::settings::frame_generation_effective(settings);
-    let dlss_fg = dlss_fg_effective(multiplier, generator);
-    // The cheap guards: no backend named, native Windows, DLSS frame
-    // generation requested. None does filesystem or adapter I/O, so they
-    // short-circuit the two costly probes below.
-    if backend_named || on_wine || !dlss_fg {
+    default_fg_backend_with(backend_named, larp_gpu::on_wine(), settings);
+}
+
+/// The testable seam behind [`default_fg_backend`]: `backend_named` and
+/// `on_wine` come in as parameters, so a test can veto on each without
+/// touching `LARP_FG_BACKEND` or the actual Wine probe (`larp_gpu::on_wine`,
+/// a process-wide `OnceLock`). The settings loader runs only after both cheap
+/// guards passed — a veto means it never runs, so the settings file is never
+/// read — and it is read at most once where it does
+/// (`larp_hle::settings::frame_generation_effective`'s single snapshot).
+fn default_fg_backend_with(
+    backend_named: bool,
+    on_wine: bool,
+    settings: impl FnOnce() -> Option<std::path::PathBuf>,
+) {
+    // The cheap guards, walked before any I/O: a backend named by the user or
+    // Wine / Proton each stop here, before the settings loader is even asked
+    // to run.
+    if backend_named || on_wine {
         return;
     }
-    // Streamline's files are probed only now that the cheap guards passed.
+    // Both cheap guards passed: only now resolve the settings file and read it
+    // (the loader runs once, and the file is read at most once into a
+    // snapshot the two options share). The multiplier and the generator,
+    // resolved the way the settings menu resolves them
+    // (`larp_hle::settings::frame_generation_effective`): the environment's
+    // values in front of the file's, a value the option does not take not
+    // used. The layer's own DLSS frame generation is requested only where a
+    // non-zero multiplier meets a DLSS (or default) generator — a saved
+    // FSR / MVFG / DittoSR generator, or a value like `7`, does not.
+    let file = settings();
+    let (multiplier, generator) = larp_hle::settings::frame_generation_effective(file.as_deref());
+    // The DLSS-frame-generation veto, now that the value is known: stop
+    // before the two costly probes below.
+    if !dlss_fg_effective(multiplier, generator) {
+        return;
+    }
+    // Streamline's files are probed only now that every cheap guard passed.
     let Ok(streamline) = larp_hle::slfg::find_runtime() else {
         return;
     };
     // The card class is the last thing asked.
     let arch = larp_hle::mfg::arch();
-    if default_backend(backend_named, on_wine, dlss_fg, true, arch) {
+    if default_backend(false, false, true, true, arch) {
         larp_hle::slfg::prefer();
         tracing::info!(
             ?arch,
@@ -264,9 +288,11 @@ fn dlss_fg_effective(multiplier: Option<f64>, generator: Option<f64>) -> bool {
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
-/// ([`fg_choice`]). `settings` is the title's settings file, where the
-/// frame generation options' values stand when the environment leaves them.
-pub fn load_mfg(settings: Option<&std::path::Path>) {
+/// ([`fg_choice`]). `settings` is a lazy loader of the title's settings file,
+/// where the frame generation options' values stand when the environment
+/// leaves them; it runs only where the cheap guards let it
+/// ([`default_fg_backend`]), so a veto costs no resolution or read.
+pub fn load_mfg(settings: impl FnOnce() -> Option<std::path::PathBuf>) {
     default_fg_backend(settings);
     if !mfg_asked() {
         return;
@@ -507,11 +533,12 @@ pub fn load_mods() {
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded. `settings` is the title's
-/// settings file, where the frame generation options' values stand when the
-/// environment leaves them (so a value saved in it is honoured, as `larp
-/// run`'s own start is).
-pub fn load_all(host: crate::host_name::Guard, settings: Option<&std::path::Path>) {
+/// module's real name back, when they are loaded. `settings` is a lazy loader
+/// of the title's settings file, where the frame generation options' values
+/// stand when the environment leaves them (so a value saved in it is
+/// honoured, as `larp run`'s own start is); it runs only where the cheap
+/// guards let it, so a veto costs no resolution or read.
+pub fn load_all(host: crate::host_name::Guard, settings: impl FnOnce() -> Option<std::path::PathBuf>) {
     load_mfg(settings);
     load_winmm(host.shown_as());
     load_mods();
@@ -950,5 +977,90 @@ mod default_backend_tests {
                 "generator {generator:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_deferral_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// These tests read and write `LARP_FG_BACKEND` and the frame generation
+    /// options' variables; hold this so two of them do not race over the
+    /// process environment.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clear the environment the start walks, so a test's loader is the only
+    /// thing that reaches for the settings file.
+    fn clear_vars() {
+        // SAFETY: this test holds `serial`, so no other test reads or writes
+        // these variables at the same time.
+        unsafe {
+            std::env::remove_var("LARP_FG_BACKEND");
+            std::env::remove_var("LARP_FRAME_GENERATION");
+            std::env::remove_var("LARP_FRAME_GENERATOR");
+            std::env::remove_var("LARP_STREAMLINE_DIR");
+            std::env::remove_var("LARP_DLSS_PATH");
+        }
+    }
+
+    /// A loader that counts how many times it is called: the settings file is
+    /// resolved only where the cheap guards let it, so a veto costs no
+    /// resolution or read.
+    fn counting_loader<'a>(
+        calls: &'a mut u32,
+        path: &'a std::path::PathBuf,
+    ) -> impl FnOnce() -> Option<std::path::PathBuf> + 'a {
+        move || {
+            *calls += 1;
+            Some(path.clone())
+        }
+    }
+
+    /// The settings file is resolved only after the cheap guards passed: a
+    /// named backend (`backend_named`) or Wine / Proton (`on_wine`) each stop
+    /// the walk before the loader is ever asked to run (`0` calls), while an
+    /// `Auto` start (no backend named, native, DLSS frame generation
+    /// requested from the file) reaches it once (`1` call — one read the two
+    /// options share, as `settings.rs` proves).
+    #[test]
+    fn the_settings_loader_defers_past_the_cheap_vetoes() {
+        let _s = serial();
+        clear_vars();
+
+        // A real file with a multiplier and a DLSS generator, so the Auto
+        // start's `dlss_fg` guard passes and the loader is reached.
+        // `find_runtime` is a pure stat probe that misses here (no
+        // `streamline\` folder), so the walk stops there, before any card
+        // probe or backend pick.
+        let dir = std::env::temp_dir().join(format!("larp-fg-deferral-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "frame_generation = 2x\nframe_generator = dlss\n").unwrap();
+
+        // 0 calls where a backend is named: the guard stops before the loader.
+        let mut calls = 0;
+        let loader = counting_loader(&mut calls, &path);
+        default_fg_backend_with(true, false, loader);
+        assert_eq!(calls, 0, "a named backend vetoes the pick before the settings file is resolved");
+
+        // 0 calls where on Wine / Proton: that guard stops before the loader.
+        calls = 0;
+        let loader = counting_loader(&mut calls, &path);
+        default_fg_backend_with(false, true, loader);
+        assert_eq!(calls, 0, "Wine / Proton vetoes the pick before the settings file is resolved");
+
+        // 1 call for an `Auto` start: no backend named, native, and the file
+        // requests DLSS frame generation, so the loader is reached once.
+        calls = 0;
+        let loader = counting_loader(&mut calls, &path);
+        default_fg_backend_with(false, false, loader);
+        assert_eq!(calls, 1, "an Auto start resolves the settings file once, after both cheap guards");
+
+        clear_vars();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

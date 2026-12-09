@@ -282,9 +282,10 @@ fn main() -> Result<()> {
             if let Some(host) = host {
                 advisor::check(heap);
                 // The title's settings file, where the frame generation
-                // options' values stand when the environment leaves them.
-                let settings = run::settings_file(&exe);
-                mods::load_all(host, settings.as_deref());
+                // options' values stand when the environment leaves them:
+                // resolved lazily, only where the start's own cheap guards
+                // let it, so a veto costs no discovery or read.
+                mods::load_all(host, || run::settings_file(&exe));
             }
             run::run(
                 &exe,

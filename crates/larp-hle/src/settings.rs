@@ -497,26 +497,49 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 /// DittoSR, or a value the option does not take, does not. `settings` is the
 /// title's settings file (the one [`load`] reads); `None` (no file) leaves
 /// the options at their defaults with the environment's still in front.
+///
+/// The file is read at most once, into a single snapshot that both options
+/// share: no read where the environment fixes both, one read where either is
+/// left to the file.
 pub fn frame_generation_effective(settings: Option<&Path>) -> (Option<f64>, Option<f64>) {
-    let effective = |key: &str| -> Option<f64> {
+    frame_generation_effective_with(settings, read_text)
+}
+
+/// The single-snapshot resolution [`frame_generation_effective`] runs, with
+/// the file's reader supplied so a test can count how many times the file is
+/// reached for: the file is read at most once, that one read being shared by
+/// both options (`0` reads where the environment fixes both, `1` where either
+/// is left to the file).
+fn frame_generation_effective_with(
+    settings: Option<&Path>,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> (Option<f64>, Option<f64>) {
+    // Each option's environment value, when a variable fixes it: its number,
+    // `None` where the variable is unset or names no value the option takes.
+    let envs: [Option<(String, f64)>; 2] = [
+        SETTINGS.iter().find(|s| s.key == "frame_generation").and_then(env),
+        SETTINGS.iter().find(|s| s.key == "frame_generator").and_then(env),
+    ];
+    // The file's last lines, one read shared by both options: no read where
+    // the environment fixes both, else one.
+    let text: Option<String> = if envs.iter().all(|e| e.is_some()) {
+        None
+    } else {
+        settings.and_then(|path| read(path).ok())
+    };
+    // The environment's value, when a variable fixes the option (its number;
+    // none where it is unset or names no value the option takes); then the
+    // file's line, where it names a choice (`default` and no line are the
+    // option's own default, `None` here).
+    let effective = |key: &str, env: &Option<(String, f64)>| -> Option<f64> {
         let def = SETTINGS.iter().find(|s| s.key == key)?;
-        // The environment's value, when a variable fixes the option (its
-        // number; none where it is unset or names no value the option takes);
-        // then the file's line, where it names a choice (`default` and no
-        // line are the option's own default, `None` here).
-        if let Some((_, value)) = env(def) {
-            return Some(value);
+        if let Some((_, value)) = env {
+            return Some(*value);
         }
-        let Some(settings) = settings else {
-            return None;
-        };
-        let Some(text) = read_text(settings).ok() else {
-            return None;
-        };
-        let value = layer_value_in(&text, def.key)?;
+        let value = layer_value_in(text.as_deref()?, def.key)?;
         parse(def, &value).flatten().map(|i| def.choices[i].value)
     };
-    (effective("frame_generation"), effective("frame_generator"))
+    (effective("frame_generation", &envs[0]), effective("frame_generator", &envs[1]))
 }
 
 #[cfg(test)]
@@ -702,6 +725,60 @@ mod frame_generation_effective_tests {
             let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
             assert!(def.env.is_some(), "{key} has no environment variable");
         }
+    }
+
+    /// The settings file is read at most once, into a single snapshot both
+    /// options share: no read where the environment fixes both, one read
+    /// where either is left to the file (even a read that fails, where the
+    /// option falls back to its default).
+    #[test]
+    fn the_settings_file_is_read_at_most_once() {
+        use super::{frame_generation_effective_with, read_text};
+        let _s = serial();
+        let path = file("read-count", "frame_generation = 5x\nframe_generator = fsr\n");
+
+        // No read where the environment fixes both options.
+        // SAFETY: this test holds `serial`, so no other test reads or writes
+        // these variables at the same time.
+        unsafe {
+            std::env::set_var("LARP_FRAME_GENERATION", "3x");
+            std::env::set_var("LARP_FRAME_GENERATOR", "dlss");
+        }
+        let mut reads = 0u32;
+        let values = frame_generation_effective_with(Some(&path), |p| {
+            reads += 1;
+            read_text(p)
+        });
+        assert_eq!(values, (Some(2.0), Some(1.0)));
+        assert_eq!(reads, 0, "the environment fixes both, so the file is not read");
+
+        // One read where the environment leaves a key to the file.
+        unsafe {
+            std::env::set_var("LARP_FRAME_GENERATION", "3x");
+            std::env::remove_var("LARP_FRAME_GENERATOR");
+        }
+        reads = 0;
+        let values = frame_generation_effective_with(Some(&path), |p| {
+            reads += 1;
+            read_text(p)
+        });
+        assert_eq!(values, (Some(2.0), Some(2.0)));
+        assert_eq!(reads, 1, "one key left to the file is one read, shared by both");
+
+        // Still one read where the read fails: the option falls back to its
+        // default.
+        clear_vars();
+        let missing = path.join("nope");
+        reads = 0;
+        let values = frame_generation_effective_with(Some(&missing), |p| {
+            reads += 1;
+            read_text(p)
+        });
+        assert_eq!(values, (None, None));
+        assert_eq!(reads, 1, "a failed read is still the one read the file costs");
+
+        clear_vars();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
 
