@@ -413,6 +413,8 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Game ticks since the last line (none outside the game's world).
+static TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
@@ -455,6 +457,7 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
+    TICKS.fetch_add(1, Relaxed);
     if sleep_enabled() && variant() != Variant::NoSleep {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -583,6 +586,7 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
+    let ticked = TICKS.swap(0, Relaxed) != 0;
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -613,7 +617,7 @@ pub(crate) fn line() {
         use std::io::Write;
         let _ = csv.lock().unwrap_or_else(PoisonError::into_inner).flush();
     }
-    rotate();
+    rotate(ticked);
 }
 
 // The driver's latency report (`NvAPI_D3D_GetLatency`): for each frame it
@@ -825,9 +829,16 @@ fn parse_reports(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (2..=60).contains(n)).unwrap_or(4)
 }
 
+/// `LARP_REFLEX_AB_CYCLES`: the rounds of all the variants after which the
+/// test build ends the run, 1 to 100; 0 or unset never.
+fn parse_cycles(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n <= 100).unwrap_or(0)
+}
+
 struct Rotation {
     variants: Vec<Variant>,
     reports: u64,
+    cycles: u64,
 }
 
 fn rotation() -> &'static Rotation {
@@ -835,11 +846,17 @@ fn rotation() -> &'static Rotation {
     ROTATION.get_or_init(|| {
         let variants = parse_variants(std::env::var("LARP_REFLEX_AB").ok().as_deref());
         let reports = parse_reports(std::env::var("LARP_REFLEX_AB_REPORTS").ok().as_deref());
+        let cycles = parse_cycles(std::env::var("LARP_REFLEX_AB_CYCLES").ok().as_deref());
         if !variants.is_empty() {
             let names: Vec<_> = variants.iter().map(|v| v.name()).collect();
-            tracing::info!("Reflex test: variants {} in turn, {} frame lines each", names.join(", "), reports);
+            tracing::info!(
+                "Reflex test: variants {} in turn, {} frame lines of the game's world each, {} rounds (0: until the end)",
+                names.join(", "),
+                reports,
+                cycles
+            );
         }
-        Rotation { variants, reports }
+        Rotation { variants, reports, cycles }
     })
 }
 
@@ -853,22 +870,43 @@ fn variant() -> Variant {
     if variants.is_empty() { Variant::Default } else { variants[TURN.load(Relaxed) as usize % variants.len()] }
 }
 
-/// At a frame line, while variants are taken in turn: the line's variant,
+/// At a frame line of the game's world (`ticked`: the title ran game ticks
+/// since the last), while variants are taken in turn: the line's variant,
 /// and the next one after its last line (given to the driver at the next
-/// tick, origin event or present).
-fn rotate() {
+/// tick, origin event or present). After the rounds asked for, the end of
+/// the run, as the title's own end makes it (the pipelines made are kept).
+fn rotate(ticked: bool) {
     let rotation = rotation();
-    if rotation.variants.is_empty() {
+    if rotation.variants.is_empty() || !ticked {
         return;
     }
     let line = IN_TURN.fetch_add(1, Relaxed) + 1;
-    tracing::info!("  Reflex test variant: {} (line {} of {})", variant().name(), line, rotation.reports);
-    if line >= rotation.reports {
-        IN_TURN.store(0, Relaxed);
-        TURN.fetch_add(1, Relaxed);
-        switched(LAST.load(Relaxed) + 1, variant());
-        GIVEN.store(NONE, Relaxed);
+    let round = TURN.load(Relaxed) / rotation.variants.len() as u64 + 1;
+    tracing::info!(
+        "  Reflex test variant: {} (line {} of {}, round {})",
+        variant().name(),
+        line,
+        rotation.reports,
+        round
+    );
+    if line < rotation.reports {
+        return;
     }
+    IN_TURN.store(0, Relaxed);
+    let turns = TURN.fetch_add(1, Relaxed) + 1;
+    if rotation.cycles != 0 && turns >= rotation.cycles * rotation.variants.len() as u64 {
+        tracing::info!("Reflex test: {} rounds of the variants done; the test build ends the run", rotation.cycles);
+        if let Some(csv) = csv() {
+            use std::io::Write;
+            let _ = csv.lock().unwrap_or_else(PoisonError::into_inner).flush();
+        }
+        crate::pipeline::save_pipeline_cache();
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: ends this process, as the title's own end does.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
+    switched(LAST.load(Relaxed) + 1, variant());
+    GIVEN.store(NONE, Relaxed);
 }
 
 /// The variants' first frames, for the file's rows: the variant of a frame
@@ -977,8 +1015,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameReport, Latency, LatencyStats, Times, Variant, parse_reports, parse_sleep_enabled, parse_variants, percentile,
-        take, variant_of,
+        FrameReport, Latency, LatencyStats, Times, Variant, parse_cycles, parse_reports, parse_sleep_enabled, parse_variants,
+        percentile, take, variant_of,
     };
 
     /// A frame the driver reported: simulation from `start` µs for 8 ms,
@@ -1076,6 +1114,9 @@ mod tests {
         assert_eq!(parse_reports(Some("3")), 3);
         assert_eq!(parse_reports(Some("1")), 4);
         assert_eq!(parse_reports(Some("x")), 4);
+        assert_eq!(parse_cycles(None), 0);
+        assert_eq!(parse_cycles(Some("6")), 6);
+        assert_eq!(parse_cycles(Some("1000")), 0);
         let switches = [(10, Variant::NoSleep), (20, Variant::MinQueue)];
         assert_eq!(variant_of(&switches, 15), Variant::NoSleep);
         assert_eq!(variant_of(&switches, 20), Variant::MinQueue);
