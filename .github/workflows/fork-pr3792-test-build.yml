@@ -1,0 +1,58 @@
+# Fork only (never for upstream): builds a larp.exe for a hardware test of
+# upstream PR #3792 and keeps it as an artifact. This branch is v1.3.0
+# (f2d29fe) with the PR's five commits (head 8cebfa6) cherry-picked on top,
+# so the test build matches the installed v1.3.0 package; this file is the
+# only other change.
+name: Fork PR 3792 test build
+
+on:
+  push:
+    branches: [claude/project-thread-owk44k]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr3792-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows release build
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Frame generation default unit tests
+        run: cargo test -p larp -- default_backend settings_deferral fg_backend_menu settings_file_path
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item target/release/larp.exe).Length
+          "larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/release/larp.exe.sha256.txt
+
+      - name: Upload the test larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-pr3792-test-${{ github.sha }}
+          path: |
+            target/release/larp.exe
+            target/release/larp.exe.sha256.txt
+          retention-days: 7
+          if-no-files-found: error
