@@ -1405,23 +1405,20 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
 }
 
-/// The keys the F10 Controls tab's "Default:" hint names for a row: those of
-/// the Classic PC layout, which is the default profile and what Reset
-/// restores. Not `default_text`: that holds the built-in keys `format_binding`
-/// shows when `controls.ini` does not set the row, as under Modern PC (#4199).
-pub(crate) fn default_binding_text(control_key: &str) -> String {
-    let classic = CLASSIC_PRESET.iter().find(|&&(key, _)| key == control_key);
-    let raw = match classic {
-        Some(&(_, text)) => text,
+/// The keys the F10 Controls tab's "Default:" hint names for a row under
+/// profile `p` (#4199): the keys `p`'s preset binds (Classic PC's layout,
+/// which Reset restores), else the built-in `default_text`, which is what
+/// `format_binding` shows for a row `controls.ini` does not set. Modern PC
+/// and Custom have no preset, so their hints keep the built-in keys.
+pub(crate) fn default_binding_text(p: Profile, control_key: &str) -> String {
+    match p.preset().iter().find(|&&(key, _)| key == control_key) {
+        Some(&(_, text)) => clean_binding(text).unwrap_or_else(|| text.to_owned()),
         None => CONTROLS
             .iter()
             .find(|m| m.key == control_key)
-            .map_or("none", |m| m.default_text),
-    };
-    raw.split(',')
-        .map(|part| parse_vk(part.trim()).map_or_else(|| part.trim().to_owned(), vk_name))
-        .collect::<Vec<_>>()
-        .join(", ")
+            .map_or("none", |m| m.default_text)
+            .to_owned(),
+    }
 }
 
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
@@ -3748,10 +3745,11 @@ mod tests {
         }
     }
 
-    /// F10's "Default:" hint names the Classic PC keys, the default profile,
-    /// not the built-in Modern PC ones in `default_text` (#4199).
+    /// F10's "Default:" hint names the active profile's keys (#4199): the
+    /// Classic PC preset's, and under Modern PC and Custom the built-in keys
+    /// in `default_text` that those profiles fall back to.
     #[test]
-    fn default_hints_name_the_classic_pc_keys() {
+    fn default_hints_name_the_active_profiles_keys() {
         for (key, shown) in [
             ("sprint", "Space"),
             ("jump", "B"),
@@ -3763,24 +3761,49 @@ mod tests {
             ("headlights", "H"),
             ("flight_pitch_down", "Num8, I"),
         ] {
-            assert_eq!(default_binding_text(key), shown, "{key}");
+            assert_eq!(default_binding_text(Profile::Classic, key), shown, "{key}");
         }
-        // Every row's hint names the keys that Reset (the Classic PC layout) binds.
-        let (mut text, mut entries) = (String::new(), HashMap::new());
-        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        // Modern PC and Custom keep the built-in keys, as the hint named them before.
+        for p in [Profile::Modern, Profile::Custom] {
+            for (key, shown) in [
+                ("sprint", "Shift"),
+                ("jump", "Space"),
+                ("reload", "R"),
+                ("crouch", "Ctrl"),
+                ("interact", "E"),
+                ("walk", "none"),
+                ("flight_pitch_down", "none"),
+            ] {
+                assert_eq!(default_binding_text(p, key), shown, "{p:?} {key}");
+            }
+            for m in CONTROLS {
+                assert_eq!(
+                    default_binding_text(p, m.key),
+                    m.default_text,
+                    "{p:?} {}",
+                    m.key
+                );
+            }
+        }
+        // Every row's hint names the keys the row has after a new controls.ini
+        // switches to the profile.
         let vks = |t: &str| {
             t.split(',')
-                .filter_map(|p| parse_vk(p.trim()))
+                .filter_map(|part| parse_vk(part.trim()))
                 .collect::<Vec<_>>()
         };
-        for m in CONTROLS {
-            let after_reset = entries.get(m.key).map_or(m.default_text, String::as_str);
-            assert_eq!(
-                vks(&default_binding_text(m.key)),
-                vks(after_reset),
-                "{}",
-                m.key
-            );
+        for p in Profile::ALL {
+            let (mut text, mut entries) = (String::new(), HashMap::new());
+            apply_profile_to(&mut text, &mut entries, p);
+            for m in CONTROLS {
+                let applied = entries.get(m.key).map_or(m.default_text, String::as_str);
+                assert_eq!(
+                    vks(&default_binding_text(p, m.key)),
+                    vks(applied),
+                    "{p:?} {}",
+                    m.key
+                );
+            }
         }
     }
 

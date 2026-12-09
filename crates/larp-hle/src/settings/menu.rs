@@ -1172,7 +1172,7 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::default_binding_text(mouse::CONTROLS[i].key)
+            mouse::default_binding_text(mouse::profile(), mouse::CONTROLS[i].key)
         )
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
