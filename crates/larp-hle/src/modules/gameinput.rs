@@ -928,6 +928,9 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        // Map close via controller never delivers WM_MOUSEMOVE; post a private
+        // HWND message so ShowCursor runs on the window thread (#1407).
+        mouse::maybe_recapture_after_map();
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);

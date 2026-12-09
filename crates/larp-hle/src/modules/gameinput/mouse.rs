@@ -160,6 +160,64 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+/// A `WM_APP_MOUSE_RECAPTURE` was posted to the window and not yet handled there.
+#[cfg(windows)]
+static RECAPTURE_POSTED: AtomicBool = AtomicBool::new(false);
+/// Private window message: the input poll saw the world map close while the
+/// capture was let go for it, and asks the window's own thread to take the
+/// capture back (`ShowCursor` counts per thread). A map closed with the
+/// controller sends the window no mouse message that would do it (#1407).
+/// Clear of `WM_APP + 0x42` (lifecycle) and larp-gpu's `0x4C..=0x4E`.
+#[cfg(windows)]
+const WM_APP_MOUSE_RECAPTURE: u32 = 0x8000 + 0x4F;
+
+/// Whether the input poll asks the window to take the capture back after the
+/// world map closed: the map let it go, it is closed now, F10 is not open,
+/// Mouse & Keyboard is on, there is a window to ask, and no ask is pending.
+#[cfg(any(windows, test))]
+fn should_post_map_recapture(
+    map_released: bool,
+    map_open: bool,
+    menu_open: bool,
+    mnk_on: bool,
+    hwnd: usize,
+    posted: bool,
+) -> bool {
+    map_released && !map_open && !menu_open && mnk_on && hwnd != 0 && !posted
+}
+
+/// Called from every input poll (`Hub::poll`, a worker thread): when the world
+/// map that let the capture go has closed, posts `WM_APP_MOUSE_RECAPTURE` to
+/// the window Raw Input is registered to. The capture itself is taken in
+/// `handle_window_message`, on the window's thread, with the same gates a
+/// mouse move there would pass.
+pub(super) fn maybe_recapture_after_map() {
+    #[cfg(windows)]
+    {
+        if !MAP_RELEASED.load(Ordering::Relaxed) {
+            return;
+        }
+        let map_open = crate::mapmouse::is_map_active();
+        let hwnd = raw_input_hwnd();
+        if !should_post_map_recapture(
+            true,
+            map_open,
+            crate::settings::is_open(),
+            mnk_enabled(),
+            hwnd,
+            RECAPTURE_POSTED.load(Ordering::Acquire),
+        ) {
+            return;
+        }
+        if RECAPTURE_POSTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !os_post_recapture(hwnd) {
+            RECAPTURE_POSTED.store(false, Ordering::Release);
+            tracing::debug!("mouse: posting the map-close re-capture failed");
+        }
+    }
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2194,6 +2252,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    PostRecapture(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2312,6 +2371,21 @@ fn os_post_cursor_sync(hwnd: usize) {
     unsafe {
         let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, 0, 0);
     }
+}
+
+#[cfg(windows)]
+fn os_post_recapture(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::PostRecapture(hwnd))).is_some() {
+        return true;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: posts a message without pointers to a window of this process.
+    unsafe { PostMessageW(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0) != 0 }
 }
 
 #[cfg(windows)]
@@ -2590,6 +2664,12 @@ pub fn handle_window_message(
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
+    // Ours alone: the title never sees it (`true` at the end). Clearing the
+    // pending flag first lets the next poll ask again if this one is refused.
+    let recapture_asked = message == WM_APP_MOUSE_RECAPTURE;
+    if recapture_asked {
+        RECAPTURE_POSTED.store(false, Ordering::Release);
+    }
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
         clear_raw_input_hwnd(target)
     } else {
@@ -2600,6 +2680,9 @@ pub fn handle_window_message(
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
+        }
+        if recapture_asked {
+            return true;
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
@@ -2647,6 +2730,12 @@ pub fn handle_window_message(
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
+            // A new release: an ask lost with an earlier window must not block this one.
+            RECAPTURE_POSTED.store(false, Ordering::Release);
+        }
+        if recapture_asked {
+            // Opened again before the ask arrived: the map keeps the mouse.
+            return true;
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
@@ -2654,13 +2743,17 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && (matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+            || (recapture_asked && MAP_RELEASED.load(Ordering::Relaxed)))
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+    }
+    if recapture_asked {
+        return true;
     }
 
     match message {
@@ -4724,6 +4817,101 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+    }
+
+    #[test]
+    fn map_close_recapture_is_asked_only_after_the_map_let_go_and_closed() {
+        // map_released, map_open, menu_open, mnk_on, hwnd, posted
+        let ask = should_post_map_recapture;
+        assert!(ask(true, false, false, true, 0x1001, false));
+        assert!(!ask(false, false, false, true, 0x1001, false));
+        assert!(!ask(true, true, false, true, 0x1001, false));
+        assert!(!ask(true, false, true, true, 0x1001, false));
+        assert!(!ask(true, false, false, false, 0x1001, false));
+        assert!(!ask(true, false, false, true, 0, false));
+        assert!(!ask(true, false, false, true, 0x1001, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn map_closed_with_the_controller_takes_the_capture_back_without_a_mouse_move() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+
+        const TEST_RAW: usize = 0x1001;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        // The map let the capture go; it has closed again (no map in tests).
+        assert!(!set_capture(hwnd, false));
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        let _ = MockOsGuard::take_ops();
+
+        // The poll asks the window once, and not again while the ask is pending.
+        maybe_recapture_after_map();
+        maybe_recapture_after_map();
+        let asked = vec![MockOsOp::PostRecapture(TEST_RAW)];
+        assert_eq!(MockOsGuard::take_ops(), asked);
+        assert!(!mouse_captured());
+
+        // On the window's thread the ask takes the capture back and is not given to the title.
+        assert!(handle_window_message(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(!RECAPTURE_POSTED.load(Ordering::Relaxed));
+
+        // Nothing to take back: the poll stays quiet.
+        let _ = MockOsGuard::take_ops();
+        maybe_recapture_after_map();
+        assert!(MockOsGuard::take_ops().is_empty());
+        RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_map_close_recapture_ask_loses_to_focus_loss_f10_and_mouse_keyboard_off() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+
+        const TEST_RAW: usize = 0x1001;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        assert!(!set_capture(hwnd, false));
+
+        // Focus lost between the ask and its arrival: no capture.
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        maybe_recapture_after_map();
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(handle_window_message(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!RECAPTURE_POSTED.load(Ordering::Relaxed));
+
+        // F10 open: the poll does not ask, and a late ask does nothing.
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(true);
+        let _ = MockOsGuard::take_ops();
+        maybe_recapture_after_map();
+        assert!(MockOsGuard::take_ops().is_empty());
+        assert!(handle_window_message(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0));
+        assert!(!mouse_captured());
+        crate::settings::set_menu_open_for_test(false);
+
+        // Mouse & Keyboard turned off between the ask and its arrival: no capture.
+        maybe_recapture_after_map();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(handle_window_message(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!RECAPTURE_POSTED.load(Ordering::Relaxed));
+        RECAPTURE_POSTED.store(false, Ordering::Relaxed);
     }
 
     #[cfg(windows)]
