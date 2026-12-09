@@ -71,6 +71,7 @@ const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
 const SLEEP: u32 = 0x852C_D1D2;
 const SET_LATENCY_MARKER: u32 = 0xD998_4C05;
+const GET_LATENCY: u32 = 0x1A58_7F9C;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
 #[repr(C)]
@@ -95,7 +96,54 @@ struct Marker {
     reserved: [u8; 56],
 }
 
+/// One frame of `NV_LATENCY_RESULT_PARAMS_V1`: when the driver saw each of
+/// the frame's markers and its own steps, in microseconds of one clock (0
+/// for one it did not see).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct FrameReport {
+    frame: u64,
+    input_sample: u64,
+    sim_start: u64,
+    sim_end: u64,
+    submit_start: u64,
+    submit_end: u64,
+    present_start: u64,
+    present_end: u64,
+    driver_start: u64,
+    driver_end: u64,
+    os_queue_start: u64,
+    os_queue_end: u64,
+    gpu_start: u64,
+    gpu_end: u64,
+    /// The card's time between its start and end of the frame, without
+    /// the idle time between.
+    gpu_active_us: u32,
+    /// From the previous frame's end on the card to this one's.
+    gpu_frame_us: u32,
+    camera_constructed: u64,
+    cross_adapter_copy_us: u32,
+    ai_frame_us: u32,
+    reserved: [u8; 104],
+}
+
+/// `NV_LATENCY_RESULT_PARAMS_V1`: the last 64 frames the card finished,
+/// oldest first (all zero until the driver has enough of them).
+#[repr(C)]
+struct LatencyResult {
+    version: u32,
+    reports: [FrameReport; 64],
+    reserved: [u8; 32],
+}
+
 const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
+const _: () = assert!(size_of::<FrameReport>() == 240 && size_of::<LatencyResult>() == 15400);
+const _: () = assert!(
+    std::mem::offset_of!(FrameReport, gpu_active_us) == 112
+        && std::mem::offset_of!(FrameReport, camera_constructed) == 120
+        && std::mem::offset_of!(FrameReport, reserved) == 136
+        && std::mem::offset_of!(LatencyResult, reports) == 8
+);
 
 /// A structure's version word: its size, and version 1 above it.
 const fn version<T>() -> u32 {
@@ -123,6 +171,9 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    /// `NvAPI_D3D_GetLatency`, where the driver has it (not through
+    /// Streamline).
+    get_latency: Option<unsafe extern "C" fn(*mut c_void, *mut LatencyResult) -> i32>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -203,13 +254,14 @@ fn give(wanted: u8) {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
+            let variant = variant();
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
+                use_markers: u8::from(variant != Variant::NoMarkers),
+                use_min_queue_time: u8::from(variant == Variant::MinQueue),
                 reserved: [0; 30],
             };
             // SAFETY: the host device and a structure of the version it
@@ -226,6 +278,10 @@ fn give(wanted: u8) {
             } else if on {
                 tracing::info!(
                     boost,
+                    streamline = api.streamline,
+                    variant = variant.name(),
+                    use_markers = mode.use_markers,
+                    use_min_queue_time = mode.use_min_queue_time,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
@@ -253,7 +309,14 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api {
+            streamline: true,
+            device: 0,
+            set_sleep_mode: unused_mode,
+            sleep: unused_sleep,
+            marker: unused_marker,
+            get_latency: None,
+        });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -288,12 +351,17 @@ fn load() -> Result<Api, String> {
             )?),
         )
     };
+    // SAFETY: as above; the driver's latency report is only read, so a
+    // driver without it loses that alone.
+    let get_latency = find(GET_LATENCY, "NvAPI_D3D_GetLatency")
+        .ok()
+        .map(|f| unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut LatencyResult) -> i32>(f) });
     // SAFETY: NVAPI's initialisation, which takes nothing.
     let status = unsafe { initialize() };
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, get_latency })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -387,7 +455,7 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled() && variant() != Variant::NoSleep {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -493,8 +561,17 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+        // The driver keeps its last 64 frames: read every 16th present, no
+        // frame is missed at any rate.
+        if PRESENTS.fetch_add(1, Relaxed) % 16 == 15 {
+            collect(api);
+        }
     }
 }
+
+/// Presents since the start, for [`present_end`]'s reading of the driver's
+/// latency report.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// The log's lines of what was counted since the last, while the mode is
 /// on, right after the frame line (`crate::host`'s meter): the sleeps for a
@@ -527,6 +604,339 @@ pub(crate) fn line() {
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
+    );
+    let frames = std::mem::take(&mut latency().frames);
+    if let Some(stats) = LatencyStats::of(&frames) {
+        tracing::info!("  {}", stats.line());
+    }
+    if let Some(csv) = csv() {
+        use std::io::Write;
+        let _ = csv.lock().unwrap_or_else(PoisonError::into_inner).flush();
+    }
+    rotate();
+}
+
+// The driver's latency report (`NvAPI_D3D_GetLatency`): for each frame it
+// finished, when the frame's markers came and when the card began and
+// ended it. From the simulation's start (the frame's input is read early in
+// the title's tick) to the card's end of the frame is the frame's latency
+// up to the display's scan-out.
+
+/// A frame's times from the driver's report, microseconds; the parts are
+/// differences of the report's times (one may be negative where markers of
+/// two threads overlap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Times {
+    /// From the simulation's start to the card's end of the frame.
+    total: i64,
+    simulation: i64,
+    /// From the simulation's end to the submission's start.
+    to_submit: i64,
+    submit: i64,
+    /// From the submission's start to the card's start of the frame.
+    to_card: i64,
+    /// The card's start of the frame to its end, and its time active in it.
+    card: i64,
+    active: i64,
+}
+
+impl Times {
+    /// A finished frame's times, if the report has its simulation's start
+    /// and the card's end.
+    fn of(report: &FrameReport) -> Option<Times> {
+        let seen = [report.frame, report.sim_start, report.sim_end, report.submit_start, report.submit_end, report.gpu_start];
+        if seen.contains(&0) || report.gpu_end <= report.sim_start {
+            return None;
+        }
+        let at = |t: u64| t as i64;
+        Some(Times {
+            total: at(report.gpu_end) - at(report.sim_start),
+            simulation: at(report.sim_end) - at(report.sim_start),
+            to_submit: at(report.submit_start) - at(report.sim_end),
+            submit: at(report.submit_end) - at(report.submit_start),
+            to_card: at(report.gpu_start) - at(report.submit_start),
+            card: at(report.gpu_end) - at(report.gpu_start),
+            active: i64::from(report.gpu_active_us),
+        })
+    }
+}
+
+/// The frames read since the last line, and the newest frame taken.
+#[derive(Default)]
+struct Latency {
+    newest: u64,
+    frames: Vec<Times>,
+}
+
+fn latency() -> std::sync::MutexGuard<'static, Latency> {
+    static LATENCY: Mutex<Latency> = Mutex::new(Latency { newest: 0, frames: Vec::new() });
+    LATENCY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads the driver's report and takes the frames newer than the last read.
+#[cold]
+fn collect(api: &Api) {
+    let Some(get) = api.get_latency else { return };
+    // SAFETY: plain integers and arrays of them; all zero is valid.
+    let mut result: Box<LatencyResult> = Box::new(unsafe { std::mem::zeroed() });
+    result.version = version::<LatencyResult>();
+    // SAFETY: the host device and a structure of the version it names.
+    if unsafe { get(api.device as *mut c_void, &mut *result) } != 0 {
+        REFUSED.fetch_add(1, Relaxed);
+        return;
+    }
+    let taken = take(&mut latency(), &result.reports);
+    if let Some(csv) = csv() {
+        let mut csv = csv.lock().unwrap_or_else(PoisonError::into_inner);
+        for report in taken {
+            write_row(&mut *csv, report);
+        }
+    }
+}
+
+/// Takes `reports`' frames newer than `latency`'s newest; returns them.
+fn take<'a>(latency: &mut Latency, reports: &'a [FrameReport]) -> Vec<&'a FrameReport> {
+    let mut taken = Vec::new();
+    for report in reports {
+        if report.frame <= latency.newest {
+            continue;
+        }
+        if let Some(times) = Times::of(report) {
+            latency.newest = report.frame;
+            latency.frames.push(times);
+            taken.push(report);
+        }
+    }
+    taken
+}
+
+/// The middle and the tail of the frames' latency, and the middle of
+/// each part, milliseconds.
+#[derive(Debug, PartialEq)]
+struct LatencyStats {
+    frames: usize,
+    median: f64,
+    p95: f64,
+    p99: f64,
+    simulation: f64,
+    to_submit: f64,
+    submit: f64,
+    to_card: f64,
+    card: f64,
+    active: f64,
+}
+
+/// The value at `share` (0..=1) of `sorted`, by nearest rank.
+fn percentile(sorted: &[i64], share: f64) -> f64 {
+    let rank = ((share * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1] as f64 / 1e3
+}
+
+impl LatencyStats {
+    fn of(frames: &[Times]) -> Option<LatencyStats> {
+        if frames.is_empty() {
+            return None;
+        }
+        let sorted = |part: fn(&Times) -> i64| {
+            let mut values: Vec<i64> = frames.iter().map(part).collect();
+            values.sort_unstable();
+            values
+        };
+        let total = sorted(|t| t.total);
+        let median = |part: fn(&Times) -> i64| percentile(&sorted(part), 0.5);
+        Some(LatencyStats {
+            frames: frames.len(),
+            median: percentile(&total, 0.5),
+            p95: percentile(&total, 0.95),
+            p99: percentile(&total, 0.99),
+            simulation: median(|t| t.simulation),
+            to_submit: median(|t| t.to_submit),
+            submit: median(|t| t.submit),
+            to_card: median(|t| t.to_card),
+            card: median(|t| t.card),
+            active: median(|t| t.active),
+        })
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "Reflex latency of {} frames (the driver's report), from the simulation's start to the card's end of the frame: median {:.1} ms, 95th percentile {:.1}, 99th {:.1}; medians of the parts: simulation {:.1} ms, from its end to the submission's start {:.1}, submission {:.1}, from the submission's start to the card's start {:.1}, the card's start to its end {:.1} ({:.1} active)",
+            self.frames,
+            self.median,
+            self.p95,
+            self.p99,
+            self.simulation,
+            self.to_submit,
+            self.submit,
+            self.to_card,
+            self.card,
+            self.active,
+        )
+    }
+}
+
+// Test build: the variants of #4642's measurements, taken in turn in one
+// run so that each is measured on the same scene, a few seconds apart
+// (`LARP_REFLEX_AB`), and each frame the driver reported to a file
+// (`LARP_REFLEX_CSV`).
+
+/// A way of giving Reflex to the driver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Variant {
+    /// As released: the sleep, the markers used to optimize, no minimum
+    /// queue time.
+    Default,
+    /// No sleep before the game tick (as `LARP_REFLEX_SLEEP=0`).
+    NoSleep,
+    /// `bUseMinQueueTime`: the driver counts all submission overlaps.
+    MinQueue,
+    /// No `bUseMarkersToOptimize`.
+    NoMarkers,
+}
+
+impl Variant {
+    const ALL: [Variant; 4] = [Variant::Default, Variant::NoSleep, Variant::MinQueue, Variant::NoMarkers];
+
+    fn name(self) -> &'static str {
+        match self {
+            Variant::Default => "default",
+            Variant::NoSleep => "nosleep",
+            Variant::MinQueue => "minqueue",
+            Variant::NoMarkers => "nomarkers",
+        }
+    }
+}
+
+/// `LARP_REFLEX_AB`: variants' names, separated by commas or spaces;
+/// unknown names are left out.
+fn parse_variants(value: Option<&str>) -> Vec<Variant> {
+    let Some(value) = value else { return Vec::new() };
+    value
+        .split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| Variant::ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(name)))
+        .collect()
+}
+
+/// `LARP_REFLEX_AB_REPORTS`: the frame lines each variant stays for, 2 to
+/// 60, default 4 (about 20 seconds).
+fn parse_reports(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (2..=60).contains(n)).unwrap_or(4)
+}
+
+struct Rotation {
+    variants: Vec<Variant>,
+    reports: u64,
+}
+
+fn rotation() -> &'static Rotation {
+    static ROTATION: OnceLock<Rotation> = OnceLock::new();
+    ROTATION.get_or_init(|| {
+        let variants = parse_variants(std::env::var("LARP_REFLEX_AB").ok().as_deref());
+        let reports = parse_reports(std::env::var("LARP_REFLEX_AB_REPORTS").ok().as_deref());
+        if !variants.is_empty() {
+            let names: Vec<_> = variants.iter().map(|v| v.name()).collect();
+            tracing::info!("Reflex test: variants {} in turn, {} frame lines each", names.join(", "), reports);
+        }
+        Rotation { variants, reports }
+    })
+}
+
+/// The variant in use (its index in the rotation) and the frame lines
+/// since it began.
+static TURN: AtomicU64 = AtomicU64::new(0);
+static IN_TURN: AtomicU64 = AtomicU64::new(0);
+
+fn variant() -> Variant {
+    let variants = &rotation().variants;
+    if variants.is_empty() { Variant::Default } else { variants[TURN.load(Relaxed) as usize % variants.len()] }
+}
+
+/// At a frame line, while variants are taken in turn: the line's variant,
+/// and the next one after its last line (given to the driver at the next
+/// tick, origin event or present).
+fn rotate() {
+    let rotation = rotation();
+    if rotation.variants.is_empty() {
+        return;
+    }
+    let line = IN_TURN.fetch_add(1, Relaxed) + 1;
+    tracing::info!("  Reflex test variant: {} (line {} of {})", variant().name(), line, rotation.reports);
+    if line >= rotation.reports {
+        IN_TURN.store(0, Relaxed);
+        TURN.fetch_add(1, Relaxed);
+        switched(LAST.load(Relaxed) + 1, variant());
+        GIVEN.store(NONE, Relaxed);
+    }
+}
+
+/// The variants' first frames, for the file's rows: the variant of a frame
+/// is that of the last switch at or before it.
+fn switches() -> std::sync::MutexGuard<'static, Vec<(u64, Variant)>> {
+    static SWITCHES: Mutex<Vec<(u64, Variant)>> = Mutex::new(Vec::new());
+    SWITCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn switched(from: u64, variant: Variant) {
+    let mut switches = switches();
+    switches.push((from, variant));
+    let excess = switches.len().saturating_sub(16);
+    switches.drain(..excess);
+}
+
+fn variant_of(switches: &[(u64, Variant)], frame: u64) -> Variant {
+    switches.iter().rev().find(|(from, _)| *from <= frame).map_or_else(
+        || rotation().variants.first().copied().unwrap_or(Variant::Default),
+        |&(_, variant)| variant,
+    )
+}
+
+/// `LARP_REFLEX_CSV`: the file each reported frame is written to, a row
+/// each.
+fn csv() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static CSV: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    CSV.get_or_init(|| {
+        use std::io::Write;
+        let path = std::env::var_os("LARP_REFLEX_CSV").filter(|p| !p.is_empty())?;
+        let file = std::fs::File::create(&path)
+            .inspect_err(|e| tracing::warn!("Reflex test: LARP_REFLEX_CSV not written: {e}"))
+            .ok()?;
+        let mut file = std::io::BufWriter::new(file);
+        let _ = writeln!(
+            file,
+            "variant,frame,input_sample,sim_start,sim_end,submit_start,submit_end,present_start,present_end,driver_start,driver_end,os_queue_start,os_queue_end,gpu_start,gpu_end,gpu_active_us,gpu_frame_us,ai_frame_us"
+        );
+        tracing::info!("Reflex test: each frame the driver reports is written to LARP_REFLEX_CSV");
+        Some(Mutex::new(file))
+    })
+    .as_ref()
+}
+
+fn write_row(out: &mut impl std::io::Write, report: &FrameReport) {
+    let variant = variant_of(&switches(), report.frame);
+    let r = report;
+    let _ = writeln!(
+        out,
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        variant.name(),
+        r.frame,
+        r.input_sample,
+        r.sim_start,
+        r.sim_end,
+        r.submit_start,
+        r.submit_end,
+        r.present_start,
+        r.present_end,
+        r.driver_start,
+        r.driver_end,
+        r.os_queue_start,
+        r.os_queue_end,
+        r.gpu_start,
+        r.gpu_end,
+        r.gpu_active_us,
+        r.gpu_frame_us,
+        r.ai_frame_us,
     );
 }
 
@@ -566,7 +976,112 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{
+        FrameReport, Latency, LatencyStats, Times, Variant, parse_reports, parse_sleep_enabled, parse_variants, percentile,
+        take, variant_of,
+    };
+
+    /// A frame the driver reported: simulation from `start` µs for 8 ms,
+    /// 2 ms to the submission, which takes 10 ms; the card begins 4 ms into
+    /// it and ends `total` µs after the simulation's start.
+    fn report(frame: u64, start: u64, total: u64) -> FrameReport {
+        // SAFETY: plain integers and arrays of them; all zero is valid.
+        let mut r: FrameReport = unsafe { std::mem::zeroed() };
+        r.frame = frame;
+        r.sim_start = start;
+        r.sim_end = start + 8_000;
+        r.submit_start = start + 10_000;
+        r.submit_end = start + 20_000;
+        r.present_start = start + 20_000;
+        r.present_end = start + 20_500;
+        r.gpu_start = start + 14_000;
+        r.gpu_end = start + total;
+        r.gpu_active_us = 15_000;
+        r
+    }
+
+    #[test]
+    fn reflex_latency_times_are_the_report_differences() {
+        let times = Times::of(&report(7, 1_000_000, 33_000)).unwrap();
+        assert_eq!(
+            times,
+            Times {
+                total: 33_000,
+                simulation: 8_000,
+                to_submit: 2_000,
+                submit: 10_000,
+                to_card: 4_000,
+                card: 19_000,
+                active: 15_000,
+            }
+        );
+    }
+
+    #[test]
+    fn reflex_latency_skips_frames_the_driver_did_not_see_whole() {
+        let mut r = report(7, 1_000_000, 33_000);
+        r.sim_start = 0;
+        assert_eq!(Times::of(&r), None);
+        let mut r = report(7, 1_000_000, 33_000);
+        r.gpu_end = r.sim_start;
+        assert_eq!(Times::of(&r), None);
+        let mut r = report(7, 1_000_000, 33_000);
+        r.submit_start = 0;
+        assert_eq!(Times::of(&r), None);
+        // SAFETY: as in `report`.
+        let zero: FrameReport = unsafe { std::mem::zeroed() };
+        assert_eq!(Times::of(&zero), None);
+    }
+
+    #[test]
+    fn reflex_latency_takes_each_frame_once() {
+        let mut latency = Latency::default();
+        let first = [report(1, 1_000, 30_000), report(2, 40_000, 31_000), report(3, 80_000, 32_000)];
+        assert_eq!(take(&mut latency, &first).len(), 3);
+        assert_eq!(latency.newest, 3);
+        // The next read overlaps the last: frames 2 and 3 again, 4 new, 5
+        // not whole yet.
+        let mut unfinished = report(5, 160_000, 34_000);
+        unfinished.gpu_start = 0;
+        let second = [report(2, 40_000, 31_000), report(3, 80_000, 32_000), report(4, 120_000, 33_000), unfinished];
+        let taken = take(&mut latency, &second);
+        assert_eq!(taken.iter().map(|r| r.frame).collect::<Vec<_>>(), [4]);
+        assert_eq!(latency.newest, 4);
+        assert_eq!(latency.frames.iter().map(|t| t.total).collect::<Vec<_>>(), [30_000, 31_000, 32_000, 33_000]);
+    }
+
+    #[test]
+    fn reflex_latency_percentiles_by_nearest_rank() {
+        let sorted: Vec<i64> = (1..=100).map(|ms| ms * 1_000).collect();
+        assert_eq!(percentile(&sorted, 0.5), 50.0);
+        assert_eq!(percentile(&sorted, 0.95), 95.0);
+        assert_eq!(percentile(&sorted, 0.99), 99.0);
+        assert_eq!(percentile(&[7_500], 0.99), 7.5);
+        let frames: Vec<Times> =
+            (1..=100).map(|i| Times::of(&report(i, i * 100_000, 20_000 + i * 100)).unwrap()).collect();
+        let stats = LatencyStats::of(&frames).unwrap();
+        assert_eq!((stats.frames, stats.median, stats.p95, stats.p99), (100, 25.0, 29.5, 29.9));
+        assert_eq!((stats.simulation, stats.to_submit, stats.submit, stats.to_card), (8.0, 2.0, 10.0, 4.0));
+        assert_eq!(LatencyStats::of(&[]), None);
+        assert!(stats.line().starts_with("Reflex latency of 100 frames"));
+    }
+
+    #[test]
+    fn reflex_test_variants_parse_and_switch_by_frame() {
+        assert_eq!(parse_variants(None), []);
+        assert_eq!(parse_variants(Some("")), []);
+        assert_eq!(parse_variants(Some("default,nosleep")), [Variant::Default, Variant::NoSleep]);
+        assert_eq!(parse_variants(Some(" MINQUEUE nomarkers bogus ")), [Variant::MinQueue, Variant::NoMarkers]);
+        assert_eq!(parse_reports(None), 4);
+        assert_eq!(parse_reports(Some("3")), 3);
+        assert_eq!(parse_reports(Some("1")), 4);
+        assert_eq!(parse_reports(Some("x")), 4);
+        let switches = [(10, Variant::NoSleep), (20, Variant::MinQueue)];
+        assert_eq!(variant_of(&switches, 15), Variant::NoSleep);
+        assert_eq!(variant_of(&switches, 20), Variant::MinQueue);
+        // Before the first switch: the rotation's first (none in tests).
+        assert_eq!(variant_of(&switches, 5), Variant::Default);
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

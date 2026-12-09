@@ -1,0 +1,55 @@
+# Fork only (never for upstream): builds the #4642 Reflex test larp.exe
+# from this branch (v1.3.0 + the test patch) and keeps it as an artifact.
+name: Fork Reflex test build
+
+on:
+  push:
+    branches: [claude/project-thread-5gc35q]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-reflex-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows tests and release build
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Reflex and frame meter unit tests
+        run: cargo test -p larp-gpu --lib -- reflex meter_tests
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item target/release/larp.exe).Length
+          "larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/release/larp.exe.sha256.txt
+
+      - name: Upload the test larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-reflex-test-${{ github.sha }}
+          path: |
+            target/release/larp.exe
+            target/release/larp.exe.sha256.txt
+          retention-days: 7
+          if-no-files-found: error
