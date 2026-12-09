@@ -372,7 +372,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (presses B; double-tap to cycle beams, hold to duck). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -538,7 +538,7 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights / duck (presses B). None by default.
     headlights_vks: Vec<u8>,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
@@ -3020,7 +3020,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= B;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -3714,9 +3714,9 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
-        // On foot H does nothing; driving, H is headlights (X).
+        // On foot H does nothing; driving, H is headlights / duck (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -3759,11 +3759,11 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
