@@ -1,0 +1,38 @@
+# Fork-only workflow: runs the Windows larp-hle tests for upstream PR #4207
+# (F10 "Default:" hint, #4199). Not meant for the upstream PR branch.
+name: Fork Windows HLE tests
+
+on:
+  push:
+    branches: [claude/project-thread-kc5see]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or SHA to test
+        default: fix/f10-default-hints
+
+permissions:
+  contents: read
+
+jobs:
+  hle-tests:
+    name: larp-hle tests (windows-latest)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'fix/f10-default-hints' }}
+      - name: Show tested commit
+        shell: bash
+        run: git log -1 --format='%H %s'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: F10 default hint test
+        run: cargo test -p larp-hle --lib default_hints_name_the_active_profiles_keys -- --nocapture
+      - name: All larp-hle tests
+        run: cargo test -p larp-hle
+      - name: Workspace tests (as upstream CI runs them)
+        run: cargo test --workspace
