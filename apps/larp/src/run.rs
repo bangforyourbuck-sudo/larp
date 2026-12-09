@@ -223,6 +223,8 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // Test build (#4642): and while a frame is slow in its submission.
+    larp_hle::reflex::stacks_at_slow_frames(larp_loader::dump_stacks_marked);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

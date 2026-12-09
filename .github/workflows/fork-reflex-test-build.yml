@@ -44,12 +44,15 @@ jobs:
           $size = (Get-Item target/release/larp.exe).Length
           "larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/release/larp.exe.sha256.txt
 
-      - name: Upload the test larp.exe
+      # larp.pdb goes beside larp.exe on the test PC: the test's stack dumps
+      # name the layer's own functions from it.
+      - name: Upload the test larp.exe and its symbols
         uses: actions/upload-artifact@v4
         with:
           name: larp-reflex-test-${{ github.sha }}
           path: |
             target/release/larp.exe
+            target/release/larp.pdb
             target/release/larp.exe.sha256.txt
           retention-days: 7
           if-no-files-found: error

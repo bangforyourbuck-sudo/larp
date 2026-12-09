@@ -61,8 +61,8 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -260,7 +260,7 @@ fn give(wanted: u8) {
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
-                use_markers: u8::from(variant != Variant::NoMarkers),
+                use_markers: u8::from(!matches!(variant, Variant::NoMarkers | Variant::AtFlip)),
                 use_min_queue_time: u8::from(variant == Variant::MinQueue),
                 reserved: [0; 30],
             };
@@ -458,22 +458,35 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
     TICKS.fetch_add(1, Relaxed);
-    if sleep_enabled() && variant() != Variant::NoSleep {
+    let variant = variant();
+    UPDATE_THREAD.store(thread(), Relaxed);
+    note(frame, At::Tick);
+    if sleep_enabled() && !matches!(variant, Variant::NoSleep | Variant::GateOnly | Variant::AtFlip) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
-        let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
-        if refused {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-        slept(before.elapsed().as_micros() as u64);
+        driver_sleep(api, frame);
+        note(frame, At::Slept);
+    }
+    if matches!(variant, Variant::Gate | Variant::GateOnly) {
+        gate();
     }
     TICK.store(frame, Relaxed);
+    note(frame, At::Simulation);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// The driver's sleep, counted for [`line`].
+fn driver_sleep(api: &Api, frame: u64) {
+    let before = Instant::now();
+    let refused = if api.streamline {
+        crate::slfg::reflex_sleep(frame) != 0
+    } else {
+        // SAFETY: the host device.
+        unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+    };
+    if refused {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+    slept(before.elapsed().as_micros() as u64);
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -489,6 +502,7 @@ pub fn tick_end() {
     if frame != 0
         && let Some(api) = api()
     {
+        note(frame, At::SimulationEnd);
         mark(api, frame, Kind::SimulationEnd);
     }
 }
@@ -498,7 +512,20 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame == 0 || FLIPPED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    note(frame, At::Flip);
+    // Test variant: the driver's sleep here, where the render thread has
+    // finished the frame before and waits for this one.
+    if variant() == Variant::AtFlip
+        && sleep_enabled()
+        && let Some(api) = api()
+    {
+        driver_sleep(api, frame);
+        note(frame, At::FlipSlept);
+    }
+    if BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
@@ -517,6 +544,8 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
+    RENDER_THREAD.store(thread(), Relaxed);
+    note(frame.0, At::Posted);
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -535,6 +564,8 @@ pub(crate) fn submit_begin() {
         submitting.current = Some(frame);
         frame.0
     };
+    SUBMIT_THREAD.store(thread(), Relaxed);
+    opened(frame);
     mark(api, frame, Kind::SubmitStart);
 }
 
@@ -544,6 +575,7 @@ pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    closed(frame);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -560,6 +592,7 @@ pub(crate) fn presenting() -> u64 {
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
+    presented(frame);
     if frame != 0
         && let Some(api) = api()
     {
@@ -609,6 +642,18 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+    let gates = GATES.swap(0, Relaxed);
+    let gated = GATE_US.swap(0, Relaxed);
+    let timed_out = GATE_TIMED_OUT.swap(0, Relaxed);
+    if gates != 0 {
+        tracing::info!(
+            "  Reflex test gate: {} game ticks waited for the present of the frame in submission, {:.1} ms on average; {} gave up after {} ms",
+            gates,
+            gated as f64 / 1e3 / gates as f64,
+            timed_out,
+            GATE_CAP.as_millis(),
+        );
+    }
     let frames = std::mem::take(&mut latency().frames);
     if let Some(stats) = LatencyStats::of(&frames) {
         tracing::info!("  {}", stats.line());
@@ -796,10 +841,26 @@ enum Variant {
     MinQueue,
     /// No `bUseMarkersToOptimize`.
     NoMarkers,
+    /// The sleep, and then no game tick begins while a frame is in
+    /// submission (from its origin event to the end of its present).
+    Gate,
+    /// That wait alone, without the driver's sleep.
+    GateOnly,
+    /// The sleep at the tick's frame-heap flip in place of the tick's
+    /// start, without `bUseMarkersToOptimize`.
+    AtFlip,
 }
 
 impl Variant {
-    const ALL: [Variant; 4] = [Variant::Default, Variant::NoSleep, Variant::MinQueue, Variant::NoMarkers];
+    const ALL: [Variant; 7] = [
+        Variant::Default,
+        Variant::NoSleep,
+        Variant::MinQueue,
+        Variant::NoMarkers,
+        Variant::Gate,
+        Variant::GateOnly,
+        Variant::AtFlip,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -807,6 +868,9 @@ impl Variant {
             Variant::NoSleep => "nosleep",
             Variant::MinQueue => "minqueue",
             Variant::NoMarkers => "nomarkers",
+            Variant::Gate => "gate",
+            Variant::GateOnly => "gateonly",
+            Variant::AtFlip => "atflip",
         }
     }
 }
@@ -943,7 +1007,7 @@ fn csv() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
         let mut file = std::io::BufWriter::new(file);
         let _ = writeln!(
             file,
-            "variant,frame,input_sample,sim_start,sim_end,submit_start,submit_end,present_start,present_end,driver_start,driver_end,os_queue_start,os_queue_end,gpu_start,gpu_end,gpu_active_us,gpu_frame_us,ai_frame_us"
+            "variant,frame,input_sample,sim_start,sim_end,submit_start,submit_end,present_start,present_end,driver_start,driver_end,os_queue_start,os_queue_end,gpu_start,gpu_end,gpu_active_us,gpu_frame_us,ai_frame_us,own_tick,own_slept,own_sim,own_flip,own_flip_slept,own_sim_end,own_posted,own_origin,own_exec_first,own_exec_last,own_present,own_presented,own_execs,own_gap_us,own_gap_at"
         );
         tracing::info!("Reflex test: each frame the driver reports is written to LARP_REFLEX_CSV");
         Some(Mutex::new(file))
@@ -954,7 +1018,8 @@ fn csv() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
 fn write_row(out: &mut impl std::io::Write, report: &FrameReport) {
     let variant = variant_of(&switches(), report.frame);
     let r = report;
-    let _ = writeln!(
+    let own = own_of(&own(), r.frame);
+    let _ = write!(
         out,
         "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         variant.name(),
@@ -976,6 +1041,298 @@ fn write_row(out: &mut impl std::io::Write, report: &FrameReport) {
         r.gpu_frame_us,
         r.ai_frame_us,
     );
+    for at in own.at {
+        let _ = write!(out, ",{at}");
+    }
+    let _ = writeln!(out, ",{},{},{}", own.execs, own.gap_us, own.gap_at);
+}
+
+// Test build, second round: the layer's own times of each frame's steps
+// (the driver's report has none of the flip, the token item or the title's
+// submissions), two more variants, and every thread's stack while a frame
+// is slow in its submission.
+
+/// Microseconds since 1970, as the driver's report counts them.
+fn now_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+fn thread() -> u64 {
+    // SAFETY: a plain query.
+    u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() })
+}
+
+/// The title's threads that last ran a game tick, posted a frame's token
+/// item and began a frame's submission.
+static UPDATE_THREAD: AtomicU64 = AtomicU64::new(0);
+static RENDER_THREAD: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_THREAD: AtomicU64 = AtomicU64::new(0);
+
+/// A step of a frame the layer notes the time of.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum At {
+    /// The tick's hook, before any sleep.
+    Tick,
+    /// After the driver's sleep before the tick.
+    Slept,
+    /// The simulation's start marker (after the gate's wait).
+    Simulation,
+    /// The tick's first frame-heap flip, and the end of the sleep there.
+    Flip,
+    FlipSlept,
+    SimulationEnd,
+    /// The render thread posts the frame's token item.
+    Posted,
+    /// The origin event, and the title's first and last submission after it.
+    Origin,
+    FirstExecute,
+    LastExecute,
+    /// The title's present, and its end.
+    Present,
+    Presented,
+}
+
+const STEPS: usize = 12;
+
+/// The layer's own times of a frame, microseconds since 1970 (0: not seen).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Own {
+    frame: u64,
+    at: [u64; STEPS],
+    /// The title's submissions between the origin event and the present.
+    execs: u64,
+    /// The longest time with no submission between the origin event and the
+    /// present, and when it began.
+    gap_us: u64,
+    gap_at: u64,
+    /// The last of the origin event and the submissions.
+    progress: u64,
+}
+
+const NO_FRAME: Own = Own { frame: 0, at: [0; STEPS], execs: 0, gap_us: 0, gap_at: 0, progress: 0 };
+const KEPT: usize = 256;
+
+fn own() -> std::sync::MutexGuard<'static, [Own; KEPT]> {
+    static OWN: Mutex<[Own; KEPT]> = Mutex::new([NO_FRAME; KEPT]);
+    OWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `frame`'s place in `kept`, emptied if an older frame had it.
+fn own_mut(kept: &mut [Own; KEPT], frame: u64) -> &mut Own {
+    let own = &mut kept[frame as usize % KEPT];
+    if own.frame != frame {
+        *own = Own { frame, ..NO_FRAME };
+    }
+    own
+}
+
+fn own_of(kept: &[Own; KEPT], frame: u64) -> Own {
+    let own = kept[frame as usize % KEPT];
+    if own.frame == frame { own } else { Own { frame, ..NO_FRAME } }
+}
+
+/// Notes `now` as a step of the frame's submission after which the title
+/// went on: the time since the step before is a gap.
+fn progressed(own: &mut Own, now: u64) {
+    if own.progress != 0 && now.saturating_sub(own.progress) > own.gap_us {
+        own.gap_us = now - own.progress;
+        own.gap_at = own.progress;
+    }
+    own.progress = now;
+}
+
+/// Whether the test's own times are kept: while variants are taken in turn.
+fn noting() -> bool {
+    !rotation().variants.is_empty()
+}
+
+fn note(frame: u64, at: At) {
+    if noting() {
+        own_mut(&mut own(), frame).at[at as usize] = now_us();
+    }
+}
+
+/// The frame in submission (from its origin event to its present; 0 for
+/// none), when it began, its last submission (or the origin event) and how
+/// many it has had: for the watcher, which takes no lock.
+static OPEN_FRAME: AtomicU64 = AtomicU64::new(0);
+static OPEN_SINCE: AtomicU64 = AtomicU64::new(0);
+static OPEN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+static OPEN_EXECS: AtomicU64 = AtomicU64::new(0);
+/// The frame from its origin event to the end of its present, for the gate.
+static IN_SUBMISSION: AtomicU64 = AtomicU64::new(0);
+
+/// The origin event of `frame`.
+fn opened(frame: u64) {
+    let now = now_us();
+    OPEN_SINCE.store(now, Relaxed);
+    OPEN_PROGRESS.store(now, Relaxed);
+    OPEN_EXECS.store(0, Relaxed);
+    OPEN_FRAME.store(frame, Relaxed);
+    IN_SUBMISSION.store(frame, Relaxed);
+    if noting() {
+        let mut kept = own();
+        let own = own_mut(&mut kept, frame);
+        own.at[At::Origin as usize] = now;
+        progressed(own, now);
+    }
+}
+
+/// The title submits lists to a queue (`crate::queue`'s `execute`).
+pub(crate) fn executed() {
+    let frame = OPEN_FRAME.load(Relaxed);
+    if frame == 0 {
+        return;
+    }
+    let now = now_us();
+    OPEN_PROGRESS.store(now, Relaxed);
+    OPEN_EXECS.fetch_add(1, Relaxed);
+    if noting() {
+        let mut kept = own();
+        let own = own_mut(&mut kept, frame);
+        if own.execs == 0 {
+            own.at[At::FirstExecute as usize] = now;
+        }
+        own.at[At::LastExecute as usize] = now;
+        own.execs += 1;
+        progressed(own, now);
+    }
+}
+
+/// The title's present of `frame` begins.
+fn closed(frame: u64) {
+    OPEN_FRAME.store(0, Relaxed);
+    if noting() {
+        let now = now_us();
+        let mut kept = own();
+        let own = own_mut(&mut kept, frame);
+        own.at[At::Present as usize] = now;
+        progressed(own, now);
+    }
+}
+
+/// The present has been made (`frame`: 0 without the mode).
+fn presented(frame: u64) {
+    if frame != 0 {
+        note(frame, At::Presented);
+    }
+    if IN_SUBMISSION.swap(0, Relaxed) != 0 {
+        drop(GATE.0.lock().unwrap_or_else(PoisonError::into_inner));
+        GATE.1.notify_all();
+    }
+}
+
+/// The gate's variants: a game tick waits here while a frame is in
+/// submission, so the tick's job graph and the frame's recording and
+/// submission do not overlap; never longer than [`GATE_CAP`].
+static GATE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+const GATE_CAP: Duration = Duration::from_millis(40);
+static GATES: AtomicU64 = AtomicU64::new(0);
+static GATE_US: AtomicU64 = AtomicU64::new(0);
+static GATE_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+
+fn gate() {
+    if IN_SUBMISSION.load(Relaxed) == 0 {
+        return;
+    }
+    let before = Instant::now();
+    let guard = GATE.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_guard, waited) = GATE
+        .1
+        .wait_timeout_while(guard, GATE_CAP, |()| IN_SUBMISSION.load(Relaxed) != 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    GATES.fetch_add(1, Relaxed);
+    GATE_US.fetch_add(before.elapsed().as_micros() as u64, Relaxed);
+    GATE_TIMED_OUT.fetch_add(u64::from(waited.timed_out()), Relaxed);
+}
+
+/// `LARP_REFLEX_STACKS`: the most stack dumps of each variant, 1 to 20; 0
+/// or unset none.
+fn parse_stacks(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n <= 20).unwrap_or(0)
+}
+
+/// A frame is slow when it has been in submission for this long, or has had
+/// no submission for this long.
+const OLD_US: u64 = 34_000;
+const QUIET_US: u64 = 10_000;
+
+/// Why the watcher dumps the stacks now, if it does: the frame in
+/// submission is `age` microseconds from its origin event and `quiet` from
+/// its last submission. The two reasons alternate (`quiet_next`), so that
+/// neither takes all the dumps; either does once none came for long.
+fn due(age: u64, quiet: u64, quiet_next: bool, waited_long: bool) -> Option<&'static str> {
+    let old = (age >= OLD_US).then_some("in submission for 34 ms");
+    let quiet = (quiet >= QUIET_US).then_some("no submission for 10 ms");
+    match (quiet_next, waited_long) {
+        (true, false) => quiet,
+        (false, false) => old,
+        (true, true) => quiet.or(old),
+        (false, true) => old.or(quiet),
+    }
+}
+
+/// `dump` prints every thread's stack under a line it is given, the threads
+/// named first (`larp_loader::dump_stacks_marked`). With
+/// `LARP_REFLEX_STACKS` and variants taken in turn, a watcher calls it while
+/// a frame is slow in its submission: from the second round on, a few times
+/// for each variant, seconds apart.
+pub fn stacks_at_slow_frames(dump: fn(&str, &[u32])) {
+    let most = parse_stacks(std::env::var("LARP_REFLEX_STACKS").ok().as_deref());
+    if most == 0 || rotation().variants.is_empty() {
+        return;
+    }
+    tracing::info!("Reflex test: every thread's stack while a frame is slow in its submission, up to {most} times for each variant");
+    let spawned = std::thread::Builder::new().name("larp-reflex-test".into()).spawn(move || watch(dump, most));
+    if let Err(e) = spawned {
+        tracing::warn!("Reflex test: no watcher thread: {e}");
+    }
+}
+
+fn watch(dump: fn(&str, &[u32]), most: u64) {
+    let variants = &rotation().variants;
+    let mut dumps = vec![0u64; variants.len()];
+    let mut total = 0u64;
+    let mut last = Instant::now();
+    let mut last_frame = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(1));
+        let frame = OPEN_FRAME.load(Relaxed);
+        if frame == 0 || frame == last_frame {
+            continue;
+        }
+        let now = now_us();
+        let age = now.saturating_sub(OPEN_SINCE.load(Relaxed));
+        let quiet = now.saturating_sub(OPEN_PROGRESS.load(Relaxed));
+        let since = last.elapsed();
+        let Some(why) = due(age, quiet, total % 2 == 0, since >= Duration::from_secs(6)) else { continue };
+        let turn = TURN.load(Relaxed) as usize;
+        let (index, round) = (turn % variants.len(), turn / variants.len() + 1);
+        // Not in the first round (the scene still loads) nor before a
+        // variant's first line (the driver still has the one before's mode).
+        if round < 2 || IN_TURN.load(Relaxed) == 0 || dumps[index] >= most || since < Duration::from_millis(2500) {
+            continue;
+        }
+        if OPEN_FRAME.load(Relaxed) != frame {
+            continue;
+        }
+        let mark = format!(
+            "Reflex test frame {frame}, variant {}, round {round}: {why}; {age} us since the origin event, {quiet} us since the last submission, {} submissions; update thread {}, render thread {}, submit thread {}; at {now} us",
+            variants[index].name(),
+            OPEN_EXECS.load(Relaxed),
+            UPDATE_THREAD.load(Relaxed),
+            RENDER_THREAD.load(Relaxed),
+            SUBMIT_THREAD.load(Relaxed),
+        );
+        let first = [SUBMIT_THREAD.load(Relaxed) as u32, RENDER_THREAD.load(Relaxed) as u32, UPDATE_THREAD.load(Relaxed) as u32];
+        dump(&mark, &first);
+        tracing::info!("Reflex test: stacks dumped in {:.1} ms: {mark}", now_us().saturating_sub(now) as f64 / 1e3);
+        dumps[index] += 1;
+        total += 1;
+        last = Instant::now();
+        last_frame = frame;
+    }
 }
 
 /// For tests of [`line`] through the frame meter (`crate::host`'s
@@ -1015,8 +1372,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameReport, Latency, LatencyStats, Times, Variant, parse_cycles, parse_reports, parse_sleep_enabled, parse_variants,
-        percentile, take, variant_of,
+        At, FrameReport, KEPT, Latency, LatencyStats, NO_FRAME, Own, Times, Variant, due, own_mut, own_of, parse_cycles,
+        parse_reports, parse_sleep_enabled, parse_stacks, parse_variants, percentile, progressed, take, variant_of,
     };
 
     /// A frame the driver reported: simulation from `start` µs for 8 ms,
@@ -1122,6 +1479,50 @@ mod tests {
         assert_eq!(variant_of(&switches, 20), Variant::MinQueue);
         // Before the first switch: the rotation's first (none in tests).
         assert_eq!(variant_of(&switches, 5), Variant::Default);
+    }
+
+    #[test]
+    fn reflex_test_second_round_variants_parse() {
+        assert_eq!(
+            parse_variants(Some("default,gate,gateonly,atflip,nosleep")),
+            [Variant::Default, Variant::Gate, Variant::GateOnly, Variant::AtFlip, Variant::NoSleep]
+        );
+        assert_eq!(parse_stacks(None), 0);
+        assert_eq!(parse_stacks(Some("6")), 6);
+        assert_eq!(parse_stacks(Some("21")), 0);
+        assert_eq!(parse_stacks(Some("x")), 0);
+    }
+
+    #[test]
+    fn reflex_test_own_times_keep_the_longest_gap_of_a_frame() {
+        let mut kept = [NO_FRAME; KEPT];
+        let own = own_mut(&mut kept, 7);
+        own.at[At::Origin as usize] = 1_000;
+        // The origin event, then submissions 2, 12 and 3 ms apart.
+        for now in [1_000, 3_000, 15_000, 18_000] {
+            progressed(own, now);
+        }
+        assert_eq!((own.gap_us, own.gap_at, own.progress), (12_000, 3_000, 18_000));
+        assert_eq!(own_of(&kept, 7).at[At::Origin as usize], 1_000);
+        // A frame that was not noted, and one whose place a newer frame took.
+        assert_eq!(own_of(&kept, 8), Own { frame: 8, ..NO_FRAME });
+        own_mut(&mut kept, 7 + KEPT as u64).at[At::Tick as usize] = 5;
+        assert_eq!(own_of(&kept, 7), Own { frame: 7, ..NO_FRAME });
+        assert_eq!(own_of(&kept, 7 + KEPT as u64).at[At::Tick as usize], 5);
+    }
+
+    #[test]
+    fn reflex_test_stack_dumps_alternate_their_reasons() {
+        // Neither slow: never.
+        assert_eq!(due(20_000, 5_000, true, true), None);
+        // Old and quiet: the reason whose turn it is.
+        assert_eq!(due(40_000, 12_000, true, false), Some("no submission for 10 ms"));
+        assert_eq!(due(40_000, 12_000, false, false), Some("in submission for 34 ms"));
+        // Only the other reason: not until none came for long.
+        assert_eq!(due(40_000, 1_000, true, false), None);
+        assert_eq!(due(40_000, 1_000, true, true), Some("in submission for 34 ms"));
+        assert_eq!(due(12_000, 11_000, false, false), None);
+        assert_eq!(due(12_000, 11_000, false, true), Some("no submission for 10 ms"));
     }
 
     #[test]
