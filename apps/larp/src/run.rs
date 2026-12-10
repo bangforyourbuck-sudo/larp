@@ -140,36 +140,59 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //   LARP_PROMPTS=auto (default):
+    //     LARP_CONTROLS=auto: follow the last device used, prompts already on
+    //       screen included (key caps after a key or the mouse; PlayStation
+    //       symbols after a DualSense/DS4; stock Xbox prompts after another
+    //       pad). Until anything is used, as below.
+    //     otherwise, chosen once at start:
+    //       LARP_CONTROLS=mnk                      -> keyboard key caps
+    //       a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //       LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
+        use larp_game::prompts::Style;
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let at_start = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+        let live = asked == PromptsAsked::Auto
+            && larp_hle::modules::gameinput::mouse::controls_mode()
+                == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+            Some((
+                vec![Style::KeyCaps, Style::PlayStation],
+                Box::new(move || {
+                    follow_last_input(larp_hle::modules::gameinput::last_input(), at_start)
+                }),
+                "Following the last device used",
+            ))
+        } else {
+            at_start.map(|style| {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                (vec![style], pick, label)
+            })
+        };
+        if let Some((styles, pick, label)) = plan {
+            if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -229,6 +252,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -479,6 +503,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        // #4191: frame generation goes by the layer's upscaler, and the menu
+        // still takes it; said here, with what an UPDATE package alone lacks.
+        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            println!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -498,6 +528,30 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What to say where neither the `fsr` nor the `dlss` folder is in
+/// `exe_dir` (larp.exe's): an UPDATE package extracted into a new folder
+/// has neither, and then no upscaler or frame generation of the layer's.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
+        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    /// #4191: the UPDATE package alone has no `fsr` folder.
+    #[test]
+    fn the_hint_is_given_only_where_both_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -753,6 +807,26 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+/// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
+/// device used: key caps for the keyboard and mouse, PlayStation symbols for
+/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
+/// say what it is) PlayStation symbols when a PlayStation pad was there at
+/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
+/// used.
+fn follow_last_input(
+    last: Option<larp_hle::modules::gameinput::LastInput>,
+    at_start: Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -775,7 +849,8 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -820,6 +895,30 @@ mod prompt_style_tests {
     }
 
     #[test]
+    fn auto_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            assert_eq!(
+                follow_last_input(Some(LastInput::KeyboardMouse), at_start),
+                Some(Style::KeyCaps),
+                "{at_start:?}"
+            );
+            assert_eq!(
+                follow_last_input(Some(LastInput::PlayStationPad), at_start),
+                Some(Style::PlayStation),
+                "{at_start:?}"
+            );
+        }
+        // Started on key caps with no pad, then picked up an Xbox pad.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        assert_eq!(
+            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
+            Some(Style::PlayStation)
+        );
+    }
+
+    #[test]
     fn no_controller_shows_key_caps() {
         assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
     }
@@ -837,7 +936,7 @@ mod prompt_style_tests {
 
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
-/// environment does not set is set from it, each budget the command line
+/// environment does not set (or sets blank) is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
@@ -945,7 +1044,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
     ];
     for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
+        if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {

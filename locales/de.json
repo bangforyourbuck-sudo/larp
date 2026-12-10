@@ -9,7 +9,7 @@
         "de-LU"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0}",
         "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
         "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",
         "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern. Ein Neustart des Spiels ist erforderlich.",
@@ -195,6 +195,7 @@
         "menu.choice.auto": "auto",
         "menu.choice.balanced": "ausgewogen",
         "menu.choice.boost": "Boost",
+        "menu.choice.custom": "benutzerdefiniert",
         "menu.choice.full": "voll",
         "menu.choice.high": "hoch",
         "menu.choice.low": "niedrig",
@@ -204,6 +205,7 @@
         "menu.choice.on": "ein",
         "menu.choice.performance": "Leistung",
         "menu.choice.quality": "Qualität",
+        "menu.choice.special": "spezial",
         "menu.choice.ultra": "Ultra",
         "menu.choice.ultra_performance": "Ultra-Leistung",
         "menu.choice.ultra_quality": "Ultra Qualität",
