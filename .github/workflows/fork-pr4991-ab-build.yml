@@ -64,21 +64,21 @@ jobs:
           export LARP_COMMIT="$(echo '${{ matrix.sha }}' | cut -c1-12)"
           cargo build --profile diag -p larp --features diagnostics
 
-      - name: Checksum
+      - name: Stage the files
         shell: pwsh
         run: |
-          $hash = (Get-FileHash target/diag/larp.exe -Algorithm SHA256).Hash
-          $size = (Get-Item target/diag/larp.exe).Length
-          "${{ matrix.side }} ${{ matrix.sha }}: larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/diag/larp.exe.sha256.txt
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/diag/larp.exe, target/diag/larp.pdb out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          $hash = (Get-FileHash out/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item out/larp.exe).Length
+          "${{ matrix.side }} ${{ matrix.sha }}: larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath out/larp.exe.sha256.txt
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: side-${{ matrix.side }}
-          path: |
-            target/diag/larp.exe
-            target/diag/larp.pdb
-            target/diag/larp.exe.sha256.txt
+          path: out/
           retention-days: 7
           if-no-files-found: error
 
@@ -123,6 +123,12 @@ jobs:
           mv side-base base
           mv side-head head
           cat base/larp.exe.sha256.txt head/larp.exe.sha256.txt | tee checksums.txt
+          # The pull request changes no shader: both builds compile the same
+          # replacement shaders. Keep one set, beside both.
+          diff -r base/shader-replace head/shader-replace
+          mv base/shader-replace shader-replace
+          rm -r head/shader-replace
+          echo "shader-replace: $(ls shader-replace | wc -l) files" | tee -a checksums.txt
           ls -lR
       - name: Upload
         uses: actions/upload-artifact@v4
