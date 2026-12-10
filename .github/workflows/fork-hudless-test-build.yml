@@ -1,10 +1,9 @@
 # Fork only (never for upstream): builds two larp.exe for a hardware test of
 # the two open upstream pull requests that tag the frame without the
 # interface for Streamline frame generation (MitarKajganic's, head f3befb0,
-# and moistman7's, head 9ed644a). This branch is v1.3.0 (f2d29fe); each
+# and moistman7's, head 32cd9f6). This branch is v1.3.0 (f2d29fe); each
 # build applies one pull request's whole diff from .github/fork-test/
-# (made by cherry-picking its commits onto v1.3.0; only a docs table row
-# needed placing by hand), so the
+# (made by cherry-picking its commits onto v1.3.0, no conflicts), so the
 # test builds match the installed v1.3.0 package.
 name: Fork HUD-less Streamline test builds
 
@@ -31,8 +30,8 @@ jobs:
         include:
           - name: pr1971-f3befb0
             patch: pr1971-f3befb0-on-v1.3.0.patch
-          - name: pr3369-9ed644a
-            patch: pr3369-9ed644a-on-v1.3.0.patch
+          - name: pr3369-32cd9f6
+            patch: pr3369-32cd9f6-on-v1.3.0.patch
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
