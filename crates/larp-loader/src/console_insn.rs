@@ -25,7 +25,7 @@
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
@@ -411,12 +411,16 @@ impl Regions {
 
     /// The end of a remembered region that holds `at`; each answer is one of
     /// the region's [`REGION_USES`].
-    fn find(&mut self, at: u64) -> Option<u64> {
+    fn find(&mut self, at: u64, counted: bool) -> Option<u64> {
         let slot = self
             .slots
             .iter_mut()
             .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
-        slot.2 -= 1;
+        // Test build: not counted under the rule that keeps a region until
+        // its slot is taken.
+        if counted {
+            slot.2 -= 1;
+        }
         Some(slot.1)
     }
 
@@ -468,6 +472,9 @@ impl Answers {
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    /// Test build, rule 2: the last run of resident, writable pages found
+    /// (start, end, answers left).
+    static RUN: std::cell::Cell<(u64, u64, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -710,8 +717,148 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     // SAFETY: the structure is plain data, which VirtualQuery fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    let before = std::time::Instant::now();
     // SAFETY: asks about an address, any address, into a local.
-    (unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0).then_some(info)
+    let answered = unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0;
+    timed(before.elapsed().as_micros() as u64, info.RegionSize as u64);
+    answered.then_some(info)
+}
+
+// Test build (the Reflex test's fourth round): how long each question to
+// Windows took, and two other rules for `writable_end`, set while the title
+// runs.
+
+/// The rule [`writable_end`] follows: 0 as released; 1 a remembered region
+/// answers until its slot is taken (its uses are not counted); 2 the
+/// kernel is asked about single pages (`QueryWorkingSetEx`) before
+/// `VirtualQuery`.
+#[cfg(windows)]
+static RULE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the rule (see [`RULE`]) for every thread from now on.
+#[cfg(windows)]
+pub fn regions_rule(rule: u8) {
+    RULE.store(rule, Relaxed);
+}
+
+/// Since they were last read: the questions, their microseconds and the
+/// longest; the single-page answers that were enough and those that were not.
+#[cfg(windows)]
+static ASKED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ASKED_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ASKED_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static RESIDENT_ANSWERS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static RESIDENT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// A question counted as slow from this many microseconds, and the slow
+/// ones kept for [`memory_queries`]: when each began (microseconds since
+/// 1970), how long it took, the thread, and the bytes of the region
+/// Windows answered for.
+#[cfg(windows)]
+const SLOW_US: u64 = 500;
+#[cfg(windows)]
+const SLOW: usize = 1024;
+#[cfg(windows)]
+static SLOW_BEGAN: [AtomicU64; SLOW] = [const { AtomicU64::new(0) }; SLOW];
+#[cfg(windows)]
+static SLOW_TOOK: [AtomicU64; SLOW] = [const { AtomicU64::new(0) }; SLOW];
+#[cfg(windows)]
+static SLOW_THREAD: [AtomicU32; SLOW] = [const { AtomicU32::new(0) }; SLOW];
+#[cfg(windows)]
+static SLOW_BYTES: [AtomicU64; SLOW] = [const { AtomicU64::new(0) }; SLOW];
+#[cfg(windows)]
+static SLOW_WRITTEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static SLOW_READ: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a question that took `us` microseconds for a region of `bytes`.
+/// On the path of an exception: no allocation, no lock.
+#[cfg(windows)]
+fn timed(us: u64, bytes: u64) {
+    ASKED.fetch_add(1, Relaxed);
+    ASKED_US.fetch_add(us, Relaxed);
+    ASKED_LONGEST_US.fetch_max(us, Relaxed);
+    if us < SLOW_US {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    let i = SLOW_WRITTEN.fetch_add(1, Relaxed) % SLOW;
+    SLOW_BEGAN[i].store(now.saturating_sub(us), Relaxed);
+    SLOW_THREAD[i].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+    SLOW_BYTES[i].store(bytes, Relaxed);
+    SLOW_TOOK[i].store(us, Relaxed);
+}
+
+/// The questions to Windows about memory since the last call: their count,
+/// their microseconds in all and the longest's, the single-page answers
+/// that were enough and those that were not; `slow` is called with each
+/// slow question's start (microseconds since 1970), microseconds, thread
+/// and region bytes.
+#[cfg(windows)]
+pub fn memory_queries(slow: &mut dyn FnMut(u64, u64, u32, u64)) -> [u64; 5] {
+    let written = SLOW_WRITTEN.load(Relaxed);
+    let from = SLOW_READ.swap(written, Relaxed).max(written.saturating_sub(SLOW));
+    for k in from..written {
+        let i = k % SLOW;
+        slow(SLOW_BEGAN[i].load(Relaxed), SLOW_TOOK[i].load(Relaxed), SLOW_THREAD[i].load(Relaxed), SLOW_BYTES[i].load(Relaxed));
+    }
+    [
+        ASKED.swap(0, Relaxed),
+        ASKED_US.swap(0, Relaxed),
+        ASKED_LONGEST_US.swap(0, Relaxed),
+        RESIDENT_ANSWERS.swap(0, Relaxed),
+        RESIDENT_MISSES.swap(0, Relaxed),
+    ]
+}
+
+/// Pages [`resident_writable_end`] asks about at once.
+#[cfg(windows)]
+const RESIDENT_ASK: usize = 64;
+
+/// Rule 2 (as upstream's pull request "ask QueryWorkingSetEx before
+/// VirtualQuery in writable_end" has it): the end of the run of resident,
+/// writable pages from `at`'s on, at most [`RESIDENT_ASK`] of them, asking
+/// the kernel about each page alone (no walk of the region); None when
+/// `at`'s page is not one.
+#[cfg(windows)]
+fn resident_writable_end(at: u64) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    let first = at & !(PAGE - 1);
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; RESIDENT_ASK] = unsafe { std::mem::zeroed() };
+    for (i, entry) in info.iter_mut().enumerate() {
+        entry.VirtualAddress = first.wrapping_add(i as u64 * PAGE) as *mut _;
+    }
+    // SAFETY: `RESIDENT_ASK` entries of the size given; our own process.
+    let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as u32) } != 0;
+    let run = if asked {
+        info.iter()
+            // SAFETY: plain data the query filled in.
+            .take_while(|entry| resident_writable(unsafe { entry.VirtualAttributes.Flags } as u64))
+            .count() as u64
+    } else {
+        0
+    };
+    if run > 0 { &RESIDENT_ANSWERS } else { &RESIDENT_MISSES }.fetch_add(1, Relaxed);
+    (run > 0).then(|| first + run * PAGE)
+}
+
+/// Whether a `QueryWorkingSetEx` answer is a page in the working set
+/// (bit 0) whose protection (bits 4-14) is read-write or
+/// execute-read-write, a caching modifier aside.
+#[cfg(windows)]
+fn resident_writable(flags: u64) -> bool {
+    const RW: u32 = 0x04;
+    const ERW: u32 = 0x40;
+    const NOCACHE_WRITECOMBINE: u32 = 0x200 | 0x400;
+    let protect = ((flags >> 4) & 0x7ff) as u32 & !NOCACHE_WRITECOMBINE;
+    flags & 1 != 0 && (protect == RW || protect == ERW)
 }
 
 /// The end of the writable region that holds `at`, or None if `at` may not
@@ -720,14 +867,32 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
+    let rule = RULE.load(Relaxed);
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
-        let end = regions.find(at);
+        let end = regions.find(at, rule != 1);
         r.set(regions);
         end
     });
     if let Ok(Some(end)) = remembered {
         return Some(end);
+    }
+    if rule == 2 {
+        let in_run = RUN.try_with(|r| {
+            let (start, end, uses) = r.get();
+            let inside = uses > 0 && start <= at && at < end;
+            if inside {
+                r.set((start, end, uses - 1));
+            }
+            inside.then_some(end)
+        });
+        if let Ok(Some(end)) = in_run {
+            return Some(end);
+        }
+        if let Some(end) = resident_writable_end(at) {
+            let _ = RUN.try_with(|r| r.set((at & !(PAGE - 1), end, REGION_USES)));
+            return Some(end);
+        }
     }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);

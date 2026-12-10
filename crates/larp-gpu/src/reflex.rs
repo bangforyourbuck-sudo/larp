@@ -642,6 +642,7 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+    memory_line();
     let gates = GATES.swap(0, Relaxed);
     let gated = GATE_US.swap(0, Relaxed);
     let timed_out = GATE_TIMED_OUT.swap(0, Relaxed);
@@ -849,10 +850,17 @@ enum Variant {
     /// The sleep at the tick's frame-heap flip in place of the tick's
     /// start, without `bUseMarkersToOptimize`.
     AtFlip,
+    /// As released, with the instruction emulation's rule 1: a writable
+    /// region it remembers answers until its slot is taken (upstream's
+    /// draft pull request 4396).
+    Pr4396,
+    /// As released, with rule 2: single pages are asked about before a
+    /// region (upstream's pull request 4991).
+    Pr4991,
 }
 
 impl Variant {
-    const ALL: [Variant; 7] = [
+    const ALL: [Variant; 9] = [
         Variant::Default,
         Variant::NoSleep,
         Variant::MinQueue,
@@ -860,6 +868,8 @@ impl Variant {
         Variant::Gate,
         Variant::GateOnly,
         Variant::AtFlip,
+        Variant::Pr4396,
+        Variant::Pr4991,
     ];
 
     fn name(self) -> &'static str {
@@ -871,6 +881,18 @@ impl Variant {
             Variant::Gate => "gate",
             Variant::GateOnly => "gateonly",
             Variant::AtFlip => "atflip",
+            Variant::Pr4396 => "pr4396",
+            Variant::Pr4991 => "pr4991",
+        }
+    }
+
+    /// The instruction emulation's rule for writable regions
+    /// (`larp_loader::regions_rule`).
+    fn rule(self) -> u8 {
+        match self {
+            Variant::Pr4396 => 1,
+            Variant::Pr4991 => 2,
+            _ => 0,
         }
     }
 }
@@ -970,6 +992,9 @@ fn rotate(ticked: bool) {
         unsafe { TerminateProcess(GetCurrentProcess(), 0) };
     }
     switched(LAST.load(Relaxed) + 1, variant());
+    if let Some(memory) = MEMORY.get() {
+        (memory.rule)(variant().rule());
+    }
     GIVEN.store(NONE, Relaxed);
 }
 
@@ -1247,6 +1272,48 @@ fn gate() {
     GATE_TIMED_OUT.fetch_add(u64::from(waited.timed_out()), Relaxed);
 }
 
+/// The instruction emulation's side of the test (`larp_loader`, which this
+/// crate does not know): `rule` sets its rule for writable regions, `read`
+/// gives its questions to Windows since the last call (their count, their
+/// microseconds in all and the longest's, the single-page answers that were
+/// enough and those that were not) and calls back with each slow one's
+/// start (microseconds since 1970), microseconds, thread and region bytes.
+struct Memory {
+    rule: fn(u8),
+    read: fn(&mut dyn FnMut(u64, u64, u32, u64)) -> [u64; 5],
+}
+
+static MEMORY: OnceLock<Memory> = OnceLock::new();
+
+/// Gives the test the instruction emulation's rule setter and counts
+/// (`larp_loader::regions_rule`, `larp_loader::memory_queries`); the first
+/// variant's rule holds from now on.
+pub fn memory_rules_with(rule: fn(u8), read: fn(&mut dyn FnMut(u64, u64, u32, u64)) -> [u64; 5]) {
+    if MEMORY.set(Memory { rule, read }).is_ok() && noting() {
+        rule(variant().rule());
+    }
+}
+
+/// The log's lines of the emulation's questions since the last line: a line
+/// for each slow one, then their sum.
+fn memory_line() {
+    let Some(memory) = MEMORY.get() else { return };
+    if !noting() {
+        return;
+    }
+    let counts = (memory.read)(&mut |began, us, thread, bytes| {
+        tracing::info!("  Reflex test slow memory query: {us} us from {began} us on thread {thread}, a region of {} MiB", bytes >> 20);
+    });
+    tracing::info!(
+        "  Reflex test memory queries of the instruction emulation since the last line: {}, {:.1} ms in all, the longest {:.1} ms; single-page answers enough {}, not enough {}",
+        counts[0],
+        counts[1] as f64 / 1e3,
+        counts[2] as f64 / 1e3,
+        counts[3],
+        counts[4],
+    );
+}
+
 /// `LARP_REFLEX_STACKS`: the most stack dumps of each variant, 1 to 20; 0
 /// or unset none.
 fn parse_stacks(value: Option<&str>) -> u64 {
@@ -1491,6 +1558,14 @@ mod tests {
         assert_eq!(parse_stacks(Some("6")), 6);
         assert_eq!(parse_stacks(Some("21")), 0);
         assert_eq!(parse_stacks(Some("x")), 0);
+    }
+
+    #[test]
+    fn reflex_test_memory_rule_variants_parse_with_their_rules() {
+        let variants = parse_variants(Some("default,pr4396,pr4991,nosleep"));
+        assert_eq!(variants, [Variant::Default, Variant::Pr4396, Variant::Pr4991, Variant::NoSleep]);
+        assert_eq!(variants.iter().map(|v| v.rule()).collect::<Vec<_>>(), [0, 1, 2, 0]);
+        assert!(Variant::ALL.iter().all(|v| parse_variants(Some(v.name())) == [*v]));
     }
 
     #[test]

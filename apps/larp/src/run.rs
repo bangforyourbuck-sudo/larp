@@ -225,6 +225,8 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     // Test build (#4642): and while a frame is slow in its submission.
     larp_hle::reflex::stacks_at_slow_frames(larp_loader::dump_stacks_marked);
+    // Test build: the instruction emulation's rule for writable regions, by the test's variant.
+    larp_hle::reflex::memory_rules_with(larp_loader::regions_rule, larp_loader::memory_queries);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
