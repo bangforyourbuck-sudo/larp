@@ -354,6 +354,42 @@ fn name_of(thread: u32) -> String {
     }
 }
 
+/// Fork test build (hitch watcher, `crate::hitch`): moves the clock the
+/// notes read now, so a hitch's notes say their time to the millisecond.
+pub(crate) fn tick_coarse() {
+    COARSE.store(now_ms(), Relaxed);
+}
+
+/// Fork test build (hitch watcher): a line for each thread with a slot that
+/// noted a wait (not idle), with what, where and for how long; and how many
+/// are idle.
+pub(crate) fn noted_lines() -> Vec<String> {
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut lines = Vec::new();
+    let mut idle = 0;
+    for s in &SLOT[..taken] {
+        let what = Doing::from(s.what.load(Relaxed));
+        match what {
+            Doing::Nothing => continue,
+            Doing::Idle => {
+                idle += 1;
+                continue;
+            }
+            _ => {}
+        }
+        lines.push(format!(
+            "thread {} \"{}\": {what:?} at {:#x} for {} ms",
+            s.thread.load(Relaxed),
+            name_of(s.thread.load(Relaxed)),
+            s.arg.load(Relaxed),
+            now.saturating_sub(s.since.load(Relaxed))
+        ));
+    }
+    lines.push(format!("{idle} more threads of ours idle; {}", crate::host::submitting_now()));
+    lines
+}
+
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {

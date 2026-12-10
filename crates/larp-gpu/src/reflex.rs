@@ -385,6 +385,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::hitch::stage(crate::hitch::Stage::TickBegin);
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -414,6 +415,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::hitch::stage(crate::hitch::Stage::TickEnd);
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -426,6 +428,7 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::hitch::stage(crate::hitch::Stage::HeapsFlipped);
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
@@ -437,6 +440,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::hitch::stage(crate::hitch::Stage::TokenPosted);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -457,6 +461,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    crate::hitch::stage(crate::hitch::Stage::SubmitBegin);
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
@@ -470,6 +475,7 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
+    crate::hitch::stage(crate::hitch::Stage::PresentBegin);
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
@@ -489,6 +495,7 @@ pub(crate) fn presenting() -> u64 {
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
+    crate::hitch::stage(crate::hitch::Stage::PresentEnd);
     if frame != 0
         && let Some(api) = api()
     {

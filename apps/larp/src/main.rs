@@ -9,6 +9,8 @@ mod census;
 mod copyback;
 mod header;
 mod heap_events;
+// Fork test build: the hitch watcher (`LARP_HITCH_FILE`).
+mod hitch;
 mod hooks;
 mod host_name;
 mod hud_virtual;

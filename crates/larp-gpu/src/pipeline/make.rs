@@ -914,6 +914,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    // Fork test build (hitch watcher): every wait counted, the longer ones kept.
+    let made_here_info = if here { super::blobs::take_last_in_play() } else { None };
+    crate::hitch::wait_ended(waited.as_micros() as u64, || crate::hitch::Wait {
+        ended_us: crate::hitch::now_us(),
+        us: waited.as_micros() as u64,
+        thread: crate::hitch::thread_id(),
+        made_here: here,
+        compute: p.computes(),
+        from_blob: made_here_info.map(|(from_blob, _)| from_blob),
+        driver_us: made_here_info.map_or(0, |(_, us)| us),
+        being_made: waiting(),
+        key: p.key().to_owned(),
+    });
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.

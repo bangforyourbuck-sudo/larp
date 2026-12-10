@@ -14857,6 +14857,8 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        // Fork test build: the hitch watcher's clock of the title's presents.
+        crate::hitch::stage(crate::hitch::Stage::Counted);
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }

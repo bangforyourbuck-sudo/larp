@@ -463,6 +463,9 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fork test build (hitch watcher): this thread's last in-play creation
+    /// ([`note_in_play`]): from its blob, and the driver's microseconds.
+    static LAST_IN_PLAY: std::cell::Cell<Option<(bool, u64)>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -528,6 +531,8 @@ fn note_in_play(from_blob: bool, driver: Duration) {
     if !IN_PLAY_NOW.with(std::cell::Cell::get) {
         return;
     }
+    // Fork test build (hitch watcher): this thread's last in-play creation.
+    LAST_IN_PLAY.set(Some((from_blob, driver.as_micros() as u64)));
     let counts = if from_blob {
         &COUNTS.in_play_from_blob
     } else {
@@ -655,6 +660,12 @@ pub(crate) struct InPlay {
     pub(crate) n: u64,
     pub(crate) total_ms: f64,
     pub(crate) longest_ms: f64,
+}
+
+/// Fork test build (hitch watcher): this thread's last in-play creation,
+/// taken: from its blob, and the driver's microseconds.
+pub(crate) fn take_last_in_play() -> Option<(bool, u64)> {
+    LAST_IN_PLAY.take()
 }
 
 /// In-play creations from their blob and compiled without one ([`in_play`]).

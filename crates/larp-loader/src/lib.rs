@@ -52,6 +52,10 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+/// Fork test build: the hitch watcher's stacks and CPU times.
+pub mod hitch_stacks {
+    pub use crate::stacks::{CpuWatch, Taken, capture, describe, name_frame, refresh_symbols, thread_ids};
+}
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;

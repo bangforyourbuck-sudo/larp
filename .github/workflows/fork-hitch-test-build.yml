@@ -1,0 +1,70 @@
+# Fork only (never for upstream): builds the 1.3.x hitch-hunt test larp.exe
+# from this branch (fork main 4ec3d53 + the hitch watcher + a log-only pager
+# commit) as a diagnostics build, with its symbols and replacement shaders.
+name: Fork hitch test build
+
+on:
+  push:
+    branches: [claude/project-thread-y665au]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-hitch-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Diagnostics build with the hitch watcher
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: hitch-test
+
+      # The log's first line names the commit; set it so a checkout's line
+      # endings can never make it read "-dirty".
+      - name: Build the diagnostics binary
+        shell: bash
+        run: |
+          export LARP_COMMIT="$(git rev-parse --short=12 HEAD)"
+          echo "LARP_COMMIT=$LARP_COMMIT"
+          cargo build --profile diag -p larp --features diagnostics
+
+      # larp.pdb goes beside larp.exe on the test PC: the hitch report names
+      # the layer's own functions from it.
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/diag/larp.exe, target/diag/larp.pdb out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          $hash = (Get-FileHash out/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item out/larp.exe).Length
+          $commit = git rev-parse --short=12 HEAD
+          "commit $commit, larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath out/larp.exe.sha256.txt
+          "shader-replace: $((Get-ChildItem out/shader-replace).Count) files" | Tee-Object -Append -FilePath out/larp.exe.sha256.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: hitch-test-build
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+      # After the upload, so the test build is there sooner.
+      - name: Stack-capture unit test
+        run: cargo test -p larp-loader --lib stacks

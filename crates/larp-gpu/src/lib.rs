@@ -80,6 +80,8 @@ pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+/// Fork test build: what the hitch watcher reads.
+pub mod hitch;
 mod finals;
 pub mod cardzones;
 mod fillclose;

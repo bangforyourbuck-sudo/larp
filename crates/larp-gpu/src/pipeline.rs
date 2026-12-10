@@ -986,6 +986,23 @@ pub fn stacks_at_stall(dump: fn()) {
 
 pub use make::configure_graphics_pipeline_residency;
 
+/// Fork test build (hitch watcher, `crate::hitch`): in-play creations by
+/// title threads from their blob and compiled (count, driver ms each).
+pub(crate) fn blobs_in_play_counts() -> ((u64, f64), (u64, f64)) {
+    let (from_blob, compiled) = blobs::in_play_counts();
+    ((from_blob.n, from_blob.total_ms), (compiled.n, compiled.total_ms))
+}
+
+/// Fork test build: pipelines queued or being made (`make::waiting`).
+pub(crate) fn make_waiting() -> u64 {
+    make::waiting()
+}
+
+/// Fork test build: pipelines being made right now (`make::making_now`).
+pub(crate) fn make_making_now() -> u64 {
+    make::making_now()
+}
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
