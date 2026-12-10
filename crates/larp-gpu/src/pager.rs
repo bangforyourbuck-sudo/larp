@@ -23,7 +23,11 @@
 //! (one a storage read still writes: when it leaves its rest). So what the
 //! process has committed of the arena is what is handed out, and a title
 //! or layer access to memory given back faults as it would on the console
-//! once the unmap ran, where it read whatever the next owner wrote. The
+//! once the unmap ran, where it read whatever the next owner wrote. Up to
+//! [`KEEP_DEFAULT_MB`] of pages given back stay committed instead ([`Kept`],
+//! `LARP_ARENA_KEEP`), so that the next hand-out over them makes no system
+//! call and does not fault its pages in again; an access to one of those
+//! reads the bytes last written there, as on the console. The
 //! layer's own reads of title memory at an address it holds from before a
 //! release go through the kernel and fail there (`crate::safecopy`). Two
 //! of its accesses come after the recording. The rectangle expansion
@@ -482,6 +486,112 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages given back and left committed.
+    kept: Kept,
+}
+
+/// How many MB of pages given back stay committed by default ([`keep_limit`]).
+pub const KEEP_DEFAULT_MB: u64 = 256;
+
+/// The most pages given back that stay committed: `LARP_ARENA_KEEP` in MB (0 turns keeping off,
+/// so every page given back is decommitted at once), else [`KEEP_DEFAULT_MB`].
+fn keep_limit() -> u32 {
+    keep_pages_for(std::env::var("LARP_ARENA_KEEP").ok().as_deref())
+}
+
+fn keep_pages_for(value: Option<&str>) -> u32 {
+    let mb = match value.map(str::trim) {
+        None | Some("") => KEEP_DEFAULT_MB,
+        Some(v) => v.parse::<u64>().unwrap_or_else(|_| {
+            tracing::warn!("LARP_ARENA_KEEP={v:?} is no number of MB; {KEEP_DEFAULT_MB} MB are kept");
+            KEEP_DEFAULT_MB
+        }),
+    };
+    // At most the arena's own size: 2^MAX_ORDER pages.
+    ((mb.min((PAGE as u64) << MAX_ORDER >> 20) << 20) / PAGE as u64) as u32
+}
+
+/// Arena pages that no hand-out holds and that stay committed, at most `limit` of them: a page
+/// given back joins them, and over the limit the highest go back to the system. A hand-out takes
+/// the lowest free block that fits ([`Buddy::take`]), so the low pages are the ones taken again
+/// soonest. A page of a live block past its committed pages may be one of them: nothing reads it,
+/// and its block's hand-out did not commit it.
+struct Kept {
+    pages: BTreeSet<u32>,
+    limit: u32,
+}
+
+/// Bytes of the arena kept committed though no hand-out holds them ([`Kept`]).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of the arena that stay committed only because they are kept ([`Kept`]): the process's
+/// commit charge counts them, the title's pager would not have had them mapped.
+pub fn kept_bytes() -> u64 {
+    KEPT_BYTES.load(Relaxed)
+}
+
+impl Kept {
+    fn new(limit: u32) -> Kept {
+        Kept { pages: BTreeSet::new(), limit }
+    }
+
+    /// `pages` pages from `page`, committed, given back: kept, and `decommit(first, count)` for each
+    /// run of pages over the limit (with keeping off, the pages given back themselves).
+    fn release(&mut self, page: u32, pages: u32, mut decommit: impl FnMut(u32, u32)) {
+        if self.limit == 0 {
+            decommit(page, pages);
+            return;
+        }
+        self.pages.extend(page..page + pages);
+        let mut over = self.pages.len().saturating_sub(self.limit as usize);
+        // From the top, in runs of neighbouring pages.
+        let mut run: Option<(u32, u32)> = None;
+        while over > 0 {
+            let p = self.pages.pop_last().expect("more pages than the limit");
+            over -= 1;
+            run = match run {
+                Some((first, n)) if first == p + 1 => Some((p, n + 1)),
+                Some((first, n)) => {
+                    decommit(first, n);
+                    Some((p, 1))
+                }
+                None => Some((p, 1)),
+            };
+        }
+        if let Some((first, n)) = run {
+            decommit(first, n);
+        }
+        self.publish();
+    }
+
+    fn publish(&self) {
+        KEPT_BYTES.store(self.pages.len() as u64 * PAGE as u64, Relaxed);
+    }
+
+    /// The kept pages among `pages` pages from `page` leave the kept ones (a hand-out over them):
+    /// which they were.
+    fn take(&mut self, page: u32, pages: u32) -> Vec<u32> {
+        if self.pages.is_empty() {
+            return Vec::new();
+        }
+        let held: Vec<u32> = self.pages.range(page..page + pages).copied().collect();
+        for p in &held {
+            self.pages.remove(p);
+        }
+        self.publish();
+        held
+    }
+
+    /// Pages [`Kept::take`] took back again (the hand-out over them was refused): they were kept
+    /// before, so the limit holds.
+    fn restore(&mut self, held: Vec<u32>) {
+        self.pages.extend(held);
+        self.publish();
+    }
+
+    fn len(&self) -> u32 {
+        self.pages.len() as u32
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -520,6 +630,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept: Kept::new(keep_limit()),
         }
     }
 
@@ -558,7 +669,8 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            let base = self.base;
+            self.kept.release(page, committed, |p, n| Self::decommit_at(base, p, n));
             self.buddy.give(page, order);
         }
     }
@@ -566,20 +678,38 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, kept) = (&mut self.resting, &mut self.buddy, &mut self.kept);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                kept.release(page, committed, |p, n| Self::decommit_at(base, p, n));
                 buddy.give(page, order);
             },
         );
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones (committed only where kept); false if the host refused.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        let held = self.kept.take(page, pages);
+        if held.len() == pages as usize {
+            add(KEPT_TAKEN, 1);
+            return true;
+        }
+        if !self.commit_system(page, pages) {
+            // A refused commit leaves the pages committed before as they were.
+            self.kept.restore(held);
+            return false;
+        }
+        // They were counted as committed while kept.
+        COMMITTED.fetch_sub(held.len() as u64 * PAGE as u64, Relaxed);
+        true
+    }
+
+    /// The system's commit of `pages` pages from `page` (pages committed already among them stay
+    /// so); counts them all as newly committed.
+    fn commit_system(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -605,10 +735,6 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
@@ -1046,7 +1172,9 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// Hand-outs whose pages were all kept committed: no system call.
+const KEPT_TAKEN: usize = 29;
+const COUNTS: usize = 30;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1245,7 +1373,8 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, resting, kept) =
+        state().as_ref().map_or((0, 0, 0), |s| (s.counted, s.resting.len(), u64::from(s.kept.len()) * PAGE as u64));
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -1255,8 +1384,8 @@ pub(crate) fn line(frames: f64) {
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
-         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB, {:.1} MB of it kept given back ({:.1} commits, \
+         {:.1} hand-outs on kept pages and {:.1} decommits a frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1281,7 +1410,9 @@ pub(crate) fn line(frames: f64) {
         mb(used),
         mb(budget),
         mb(COMMITTED.load(Relaxed)),
+        mb(kept),
         c[COMMITS],
+        c[KEPT_TAKEN],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
         c[IN_FLIGHT_ASKS],
@@ -1453,6 +1584,76 @@ mod tests {
         assert!(line.contains("in the last 60 s"), "{line}");
         assert!(line.contains("stream_budget"), "{line}");
         assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    /// Runs `kept.release`, returning the decommitted runs.
+    fn released(kept: &mut Kept, page: u32, pages: u32) -> Vec<(u32, u32)> {
+        let mut runs = Vec::new();
+        kept.release(page, pages, |p, n| runs.push((p, n)));
+        runs
+    }
+
+    #[test]
+    fn the_keep_limit_is_in_mb_and_zero_turns_it_off() {
+        let per_mb = (1 << 20) / PAGE as u32;
+        assert_eq!(keep_pages_for(None), KEEP_DEFAULT_MB as u32 * per_mb);
+        assert_eq!(keep_pages_for(Some(" ")), KEEP_DEFAULT_MB as u32 * per_mb);
+        assert_eq!(keep_pages_for(Some("0")), 0);
+        assert_eq!(keep_pages_for(Some(" 64 ")), 64 * per_mb);
+        assert_eq!(keep_pages_for(Some("lots")), KEEP_DEFAULT_MB as u32 * per_mb);
+        // No more than the arena can hold, and no overflow.
+        assert_eq!(keep_pages_for(Some("18446744073709551615")), 1 << MAX_ORDER);
+    }
+
+    #[test]
+    fn with_keeping_off_pages_given_back_are_decommitted_at_once() {
+        let mut kept = Kept::new(0);
+        assert_eq!(released(&mut kept, 8, 3), [(8, 3)]);
+        assert_eq!(kept.len(), 0);
+        assert!(kept.take(8, 3).is_empty());
+    }
+
+    #[test]
+    fn pages_given_back_stay_committed_up_to_the_limit_and_the_highest_go_first() {
+        let mut kept = Kept::new(6);
+        assert!(released(&mut kept, 10, 4).is_empty());
+        assert!(released(&mut kept, 2, 2).is_empty());
+        assert_eq!(kept.len(), 6);
+        // Over the limit by 3: the highest three, 11 to 13, in one run.
+        assert_eq!(released(&mut kept, 4, 3), [(11, 3)]);
+        assert_eq!(kept.pages.iter().copied().collect::<Vec<_>>(), [2, 3, 4, 5, 6, 10]);
+        // Pages given back below the kept ones push out the highest: runs that are not
+        // neighbours are decommitted apart, highest first.
+        let mut kept = Kept::new(3);
+        released(&mut kept, 10, 2);
+        released(&mut kept, 20, 1);
+        assert_eq!(released(&mut kept, 0, 2), [(20, 1), (11, 1)]);
+        assert_eq!(kept.pages.iter().copied().collect::<Vec<_>>(), [0, 1, 10]);
+    }
+
+    #[test]
+    fn a_block_larger_than_the_limit_keeps_only_its_lowest_pages() {
+        let mut kept = Kept::new(4);
+        assert_eq!(released(&mut kept, 0, 16), [(4, 12)]);
+        assert_eq!(kept.pages.iter().copied().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_hand_out_takes_the_kept_pages_it_covers_and_a_refusal_restores_them() {
+        let mut kept = Kept::new(16);
+        released(&mut kept, 0, 4);
+        released(&mut kept, 8, 2);
+        // A block over pages 2 to 9: 2, 3, 8 and 9 were kept, 4 to 7 were not.
+        let held = kept.take(2, 8);
+        assert_eq!(held, [2, 3, 8, 9]);
+        assert_eq!(kept.pages.iter().copied().collect::<Vec<_>>(), [0, 1]);
+        kept.restore(held);
+        assert_eq!(kept.len(), 6);
+        // Wholly kept: no system call needed.
+        assert_eq!(kept.take(0, 2).len(), 2);
+        // Pages taken are not decommitted by a later eviction.
+        assert!(released(&mut kept, 30, 1).is_empty());
+        assert!(!kept.pages.contains(&0) && !kept.pages.contains(&1));
     }
 
     #[test]

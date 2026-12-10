@@ -1790,7 +1790,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // recorded otherwise ([`tracking`]).
     let title = report_title_memory();
     let own = title.then(title_used).flatten();
-    let process = counters.PagefileUsage;
+    // Less the streaming arena's pages kept committed after their release
+    // (`larp_gpu::pager::kept_bytes`), which the title's pager would have
+    // unmapped: keeping them must not make the title think it uses more.
+    let process = counters.PagefileUsage.saturating_sub(larp_gpu::pager::kept_bytes() as usize);
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: told(own, process, title),
