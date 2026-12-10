@@ -41,6 +41,8 @@
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -175,10 +177,10 @@ fn native_folder_around_driver(adapter: [u8; 32], pix: bool) -> (String, &'stati
     (format!("blobs-windows-v1-{adapter}-"), if pix { "-pix" } else { "-plain" })
 }
 
-/// Deletes the native Windows entry folders under `root` that an older
-/// driver of this adapter made in this PIX mode, if each holds nothing but
-/// what the blob store keeps there, and gives how many it deleted and
-/// their bytes. The host refuses every blob in them
+/// Deletes what the blob store wrote in the native Windows entry folders
+/// under `root` that an older driver of this adapter made in this PIX
+/// mode, then each of those folders left empty, and gives what it deleted
+/// and left. The host refuses every blob in them
 /// (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), so they are only disk space,
 /// several GB each, and every driver update left one behind (#5223).
 ///
@@ -186,93 +188,240 @@ fn native_folder_around_driver(adapter: [u8; 32], pix: bool) -> (String, &'stati
 /// this adapter and mode and a lower driver version, is looked at: the
 /// current driver's, a newer one's (a driver rolled back), another
 /// adapter's or mode's, the legacy `blobs` folders and anything else
-/// under `root` are kept. Such a folder is deleted only if all it holds is
-/// the store's ([`owned_bytes`]); with anything else in it, it is kept
-/// whole and said so. It is deleted with `std::fs::remove_dir_all`, which
-/// works from the folder's own handle and removes a link, never what it
-/// points to, so the deletion stays inside the folder that was looked at.
+/// under `root` are kept. In such a folder ([`clear`]) a file is deleted
+/// only if the store gives its files that name there and its contents
+/// begin as the store writes them ([`inspect`]); anything else is left,
+/// and a folder is deleted only once it is empty.
+///
+/// Each folder is opened once, not through a link or junction, and listed
+/// from that handle, and what it holds is opened relative to that handle
+/// ([`open_in`]), never by a path. A file is read and deleted through the
+/// one handle it was opened with, which lets no other handle write,
+/// rename or delete it meanwhile, so what is deleted is what was looked
+/// at. Only what was listed is deleted, and a folder only through its own
+/// handle, which the file system refuses for one that is not empty: never
+/// what it holds with it. No reparse point (link, junction, cloud
+/// placeholder) is followed or deleted, nor a file with a second name.
 ///
 /// A pipelines folder shared by two Windows installations or two PCs
 /// whose GPUs give the same adapter key, on different drivers, loses the
-/// older driver's pipelines at each start on the newer one: the setup
-/// guide says to give each its own pipelines folder.
-fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> (usize, u64) {
+/// older driver's pipelines at each start on the newer one, also while
+/// the older one runs, which then compiles them again (and may fail to
+/// write one meanwhile): this runs once in each process
+/// ([`remove_older_drivers_later`]) and knows of no other. The setup guide
+/// says to give each its own pipelines folder.
+fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> Removed {
+    let mut removed = Removed::default();
     let (before, after) = native_folder_around_driver(identity.adapter, identity.pix);
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return (0, 0);
-    };
-    let mut removed = (0, 0);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(driver) = name
+    let Ok(dir) = open_root(root) else { return removed };
+    let Ok(listed) = list(&dir) else { return removed };
+    for child in listed {
+        let Some(driver) = child
+            .name
             .to_str()
             .and_then(|name| name.strip_prefix(before.as_str()))
             .and_then(|rest| rest.strip_suffix(after))
-            .filter(|hex| lower_hex(hex, 16))
+            .filter(|hex| is_lower_hex(hex, 16))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         else {
             continue;
         };
-        if driver >= identity.driver || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if driver >= identity.driver || !child.is_dir() {
             continue;
         }
-        let folder = entry.path();
-        match owned_bytes(&folder) {
-            Ok(bytes) => match std::fs::remove_dir_all(&folder) {
-                Ok(()) => {
-                    removed.0 += 1;
-                    removed.1 += bytes;
-                }
-                Err(error) => tracing::debug!(
-                    folder = %folder.display(),
-                    %error,
-                    "pipeline blobs: an older driver's folder is not deleted"
-                ),
-            },
-            Err(foreign) => tracing::info!(
-                folder = %folder.display(),
-                holds = %foreign.display(),
-                "pipeline blobs: an older driver's folder is kept, it holds what is not the store's"
-            ),
+        let path = root.join(&child.name);
+        let left = removed.left.len();
+        let gone = match open_dir_in(&dir, &child.name).and_then(|folder| Ok((list(&folder)?, folder))) {
+            Ok((listed, folder)) => clear(&folder, &path, listed, Level::Driver, &mut removed),
+            Err(_) => {
+                removed.left.push(path.clone());
+                false
+            }
+        };
+        if gone {
+            removed.folders += 1;
+        } else {
+            tracing::info!(
+                folder = %path.display(),
+                left = removed.left.len() - left,
+                first = %removed.left.get(left).map_or(path.display(), |first| first.display()),
+                "pipeline blobs: an older driver's folder is kept, it holds what is not certainly the store's"
+            );
         }
     }
     removed
 }
 
-/// The bytes of what `folder`, an older driver's, holds if all of it is
-/// the blob store's, none of it a link: two-digit folders ([`path_of`])
-/// of entries and their temporary files ([`is_entry_file`]), and the warm
-/// manifest's files (`super::manifest::is_own_file`). Otherwise the first
-/// thing found that is not, or that could not be read.
-fn owned_bytes(folder: &Path) -> Result<u64, PathBuf> {
-    let mut bytes = 0;
-    for child in std::fs::read_dir(folder).map_err(|_| folder.to_owned())? {
-        let child = child.map_err(|_| folder.to_owned())?;
-        let is_dir = child.file_type().is_ok_and(|kind| kind.is_dir());
-        if is_dir && child.file_name().to_str().is_some_and(|name| lower_hex(name, 2)) {
-            let path = child.path();
-            for file in std::fs::read_dir(&path).map_err(|_| path.clone())? {
-                bytes += own_file_bytes(&file.map_err(|_| path.clone())?, is_entry_file)?;
-            }
-        } else {
-            bytes += own_file_bytes(&child, super::manifest::is_own_file)?;
-        }
-    }
-    Ok(bytes)
+/// What [`remove_older_drivers`] deleted and left.
+#[derive(Debug, Default)]
+struct Removed {
+    /// Older drivers' folders deleted, once empty.
+    folders: usize,
+    /// The store's files deleted, and their bytes.
+    files: usize,
+    bytes: u64,
+    /// What was left in those folders: what is not certainly the store's,
+    /// and what could not be opened or deleted.
+    left: Vec<PathBuf>,
 }
 
-/// `entry`'s bytes if it is a file, not a link, whose name `own` takes;
-/// its path otherwise.
-fn own_file_bytes(entry: &std::fs::DirEntry, own: fn(&str) -> bool) -> Result<u64, PathBuf> {
-    let file = entry.file_type().is_ok_and(|kind| kind.is_file());
-    match entry.metadata() {
-        Ok(meta) if file && entry.file_name().to_str().is_some_and(own) => Ok(meta.len()),
-        _ => Err(entry.path()),
+/// Which of the store's folders [`clear`] is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// A driver's folder: two-digit folders ([`path_of`]), the warm
+    /// manifest's files and the names' index's ([`is_index_file`]).
+    Driver,
+    /// A two-digit folder: entries and their temporary files
+    /// ([`is_entry_file`]).
+    Entries,
+}
+
+/// Deletes in `folder` (at `path`, which only names it in what is left)
+/// what of `listed` [`inspect`] finds is the store's, in its two-digit
+/// folders too if it is a driver's, then `folder` if it is empty; adds to
+/// `removed` what it deleted and left. Whether `folder` was deleted.
+///
+/// Only what is in `listed` is looked at: anything put in `folder` since it
+/// was listed is left, and keeps it.
+fn clear(folder: &File, path: &Path, listed: Vec<Child>, level: Level, removed: &mut Removed) -> bool {
+    let left = removed.left.len();
+    for child in listed {
+        let at = path.join(&child.name);
+        let name = child.name.to_str().unwrap_or_default();
+        if level == Level::Driver && child.is_dir() && is_lower_hex(name, 2) {
+            let entries = open_dir_in(folder, &child.name).and_then(|sub| Ok((list(&sub)?, sub)));
+            match entries {
+                Ok((listed, sub)) => {
+                    // What is left there, or the folder itself, is in `left`.
+                    clear(&sub, &at, listed, Level::Entries, removed);
+                }
+                // Gone since it was listed: nothing is left of it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => removed.left.push(at),
+            }
+            continue;
+        }
+        let named = child.is_file()
+            && match level {
+                Level::Driver => super::manifest::is_own_file(name) || is_index_file(name),
+                Level::Entries => is_entry_file(name),
+            };
+        if !named {
+            removed.left.push(at);
+            continue;
+        }
+        match inspect(folder, &child.name, level) {
+            Ok(Some((file, len))) if mark_deleted(&file).is_ok() => {
+                removed.files += 1;
+                removed.bytes += len;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => removed.left.push(at),
+        }
     }
+    let gone = removed.left.len() == left && mark_deleted(folder).is_ok();
+    if !gone && removed.left.len() == left {
+        removed.left.push(path.to_owned());
+    }
+    gone
+}
+
+/// Most bytes of a names' index ([`is_index_file`]) read to tell it is
+/// one: 2.9 MB hold 88,000 names, a full cache.
+const INDEX_MOST: u64 = 64 << 20;
+
+/// The file `name` in `folder` (at `level`), opened for its deletion, and
+/// its bytes, if it is the store's: a plain file (not a reparse point, with
+/// no other name) whose contents begin as the store writes a file of that
+/// name there ([`is_own`]); `None` if it is not. It is opened relative to
+/// `folder`, sharing reading alone: until the handle is closed, no other
+/// can write, rename or delete it, and one that writes it already keeps it
+/// from being opened (an error).
+fn inspect(folder: &File, name: &OsStr, level: Level) -> std::io::Result<Option<(File, u64)>> {
+    use std::io::Read;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = open_in(folder, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ, false)?;
+    let info = standard_info(&file)?;
+    let (Some(name), Ok(len)) = (name.to_str(), u64::try_from(info.EndOfFile)) else {
+        return Ok(None);
+    };
+    if info.Directory || info.DeletePending || info.NumberOfLinks != 1 {
+        return Ok(None);
+    }
+    let head = match is_index_file(name) {
+        true if len > INDEX_MOST => return Ok(None),
+        true => len,
+        false => OWN_HEAD as u64,
+    };
+    let mut bytes = Vec::new();
+    (&file).take(head).read_to_end(&mut bytes)?;
+    Ok(is_own(name, &bytes, len, level).then_some((file, len)))
+}
+
+/// How many first bytes of an entry's or the warm manifest's file
+/// [`is_own`] is given.
+const OWN_HEAD: usize = 16;
+
+/// Whether a file named `name` in a folder at `level`, `len` bytes long
+/// and beginning with `head` (all of it, for the names' index), is one the
+/// store writes there.
+fn is_own(name: &str, head: &[u8], len: u64, level: Level) -> bool {
+    match level {
+        Level::Entries => is_entry_file(name) && is_entry_bytes(head, len, name.len() == 30),
+        Level::Driver => {
+            super::manifest::is_own(name, head, len)
+                || is_index_file(name) && head.len() as u64 == len && is_index_text(head)
+        }
+    }
+}
+
+/// Whether `head`, the first bytes of a file `len` bytes long, is how
+/// [`write`] begins an entry's file (`whole`) or its temporary file:
+/// [`TAG`], then the blob's length (u64, little-endian), which a whole
+/// file holds after its [`HEADER`] and a temporary one at most. The hash
+/// after them is not checked: that is reading every blob whole, and one
+/// that does not match is still the store's ([`Found::Damaged`]).
+fn is_entry_bytes(head: &[u8], len: u64, whole: bool) -> bool {
+    let (Some(tag), Some(blob)) = (head.get(..8), head.get(8..16).and_then(|b| b.try_into().ok())) else {
+        return false;
+    };
+    let blob = u64::from_le_bytes(blob);
+    let header = HEADER as u64;
+    let fits = if whole {
+        len > header && len - header == blob
+    } else {
+        len >= 16 && len <= header.saturating_add(blob)
+    };
+    tag == TAG && fits
+}
+
+/// The index of the entries' names that #5362 keeps beside a driver's
+/// two-digit folders, one name of 32 hex digits a line.
+const INDEX_FILE: &str = "blobs-index-v1.txt";
+
+/// Whether `name` is that of the names' index ([`INDEX_FILE`]) or of the
+/// temporary file it is written to whole (`blobs-index-v1.<pid>.tmp`), as
+/// a killed run may leave it.
+fn is_index_file(name: &str) -> bool {
+    name == INDEX_FILE
+        || name
+            .strip_prefix("blobs-index-v1.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `text` is what the names' index is written as: lines of 32
+/// lower-case hex digits, each ended by `\n`, and at most one line cut
+/// short after them (a write cut by a kill). Empty, it is not.
+fn is_index_text(text: &[u8]) -> bool {
+    let mut lines = text.split(|&b| b == b'\n');
+    let last = lines.next_back().unwrap_or_default();
+    let hex = |line: &[u8]| line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    !text.is_empty() && last.len() <= 32 && hex(last) && lines.all(|line| line.len() == 32 && hex(line))
 }
 
 /// Whether `text` is `len` lower-case hex digits.
-fn lower_hex(text: &str, len: usize) -> bool {
+fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -283,7 +432,7 @@ fn is_entry_file(name: &str) -> bool {
     let Some((entry, rest)) = name.split_at_checked(30) else {
         return false;
     };
-    lower_hex(entry, 30)
+    is_lower_hex(entry, 30)
         && (rest.is_empty()
             || rest
                 .strip_prefix('.')
@@ -291,8 +440,211 @@ fn is_entry_file(name: &str) -> bool {
                 .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())))
 }
 
-/// Deletes the folders of this adapter's older drivers
-/// ([`remove_older_drivers`]) on a thread of its own below normal
+/// What a folder holds, as [`list`] gives it.
+struct Child {
+    name: OsString,
+    attributes: u32,
+}
+
+impl Child {
+    /// A folder, not a reparse point.
+    fn is_dir(&self) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        self.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == FILE_ATTRIBUTE_DIRECTORY
+    }
+
+    /// A file, not a reparse point.
+    fn is_file(&self) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        self.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+}
+
+/// The pipelines folder `root`, opened to list it ([`list`]) and open what
+/// it holds ([`open_in`]); a link or junction to it is followed, as the
+/// configured folder may be one.
+fn open_root(root: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root)
+}
+
+/// The folder `name` in `parent` ([`open_in`]), opened to list it, open
+/// what it holds and delete it, if it is a folder and not a reparse point.
+/// Other handles may read it and add to it, not rename or delete it.
+fn open_dir_in(parent: &File, name: &OsStr) -> std::io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE;
+    open_in(parent, name, access, FILE_SHARE_READ | FILE_SHARE_WRITE, true)
+}
+
+/// `name` in the folder `parent` (one name, no path), opened relative to
+/// `parent`'s handle with `access` and `share`, as a folder if `dir` and
+/// a file if not; a reparse point is opened as itself, not followed, and
+/// then refused, as is something else than asked for.
+fn open_in(parent: &File, name: &OsStr, access: u32, share: u32, dir: bool) -> std::io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::*;
+    use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let bytes = u16::try_from(wide.len() * 2)
+        .ok()
+        .filter(|_| !wide.is_empty() && !wide.contains(&u16::from(b'\\')))
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let object = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_ptr().cast_mut() };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &object,
+        Attributes: 0,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let kind = if dir { FILE_DIRECTORY_FILE } else { FILE_NON_DIRECTORY_FILE };
+    let mut handle = std::ptr::null_mut();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer is to a live local for the call, `object`'s
+    // buffer of `bytes` bytes; the handle written is ours.
+    let code = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            0,
+            share,
+            FILE_OPEN,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if code < 0 {
+        // SAFETY: a plain conversion of a status code.
+        return Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(code) } as i32));
+    }
+    // SAFETY: NtCreateFile succeeded: `handle` is open and owned by nobody else.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    by_handle(&file, FileAttributeTagInfo, &mut tag)?;
+    let is_dir = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || is_dir != dir {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+/// `file`'s standard information: its size, its names, whether it is a
+/// folder or to be deleted.
+fn standard_info(file: &File) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::FILE_STANDARD_INFO> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let mut info = FILE_STANDARD_INFO::default();
+    by_handle(file, FileStandardInfo, &mut info)?;
+    Ok(info)
+}
+
+/// Fills `info` with `file`'s information of `class`, of `info`'s type.
+fn by_handle<T>(file: &File, class: i32, info: &mut T) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+    // SAFETY: `info` is a live, writable `T` of the size given, the type of `class`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), class, (info as *mut T).cast(), size_of::<T>() as u32)
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Deletes `file`, opened with `DELETE`, through its handle: its name goes
+/// at once (POSIX semantics, NTFS since Windows 10 1709), also if another
+/// handle has it open with deleting shared, as an antivirus scan may; or,
+/// where the file system has no such deletion, once its handles are
+/// closed. For a folder that is not empty, the file system refuses it.
+fn mark_deleted(file: &File) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    match set_by_handle(file, FileDispositionInfoEx, &posix) {
+        Err(error)
+            if [ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED]
+                .iter()
+                .any(|&code| error.raw_os_error() == Some(code as i32)) =>
+        {
+            set_by_handle(file, FileDispositionInfo, &FILE_DISPOSITION_INFO { DeleteFile: true })
+        }
+        done => done,
+    }
+}
+
+/// Sets `file`'s information of `class` to `info`, of `class`'s type.
+fn set_by_handle<T>(file: &File, class: i32, info: &T) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+    // SAFETY: `info` is a live `T` of the size given, the type of `class`.
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), class, (info as *const T).cast(), size_of::<T>() as u32)
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// What the folder `dir` holds, read from its handle (`.` and `..` left
+/// out).
+fn list(dir: &File) -> std::io::Result<Vec<Child>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    // 64 KiB, aligned as the records are (8 bytes).
+    let mut buffer = vec![0u64; 8 << 10];
+    let mut class = FileIdBothDirectoryRestartInfo;
+    let mut children = Vec::new();
+    loop {
+        // SAFETY: the buffer is live and writable for its whole size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+            )
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(children) } else { Err(error) };
+        }
+        class = FileIdBothDirectoryInfo;
+        let mut at = 0;
+        loop {
+            // SAFETY: the call wrote a chain of records into the buffer,
+            // each 8-byte aligned at the offset the one before gives, its
+            // name of `FileNameLength` bytes inside the buffer; read
+            // through raw pointers, never past what was written.
+            let (name, attributes, next) = unsafe {
+                let record = buffer.as_ptr().cast::<u8>().add(at).cast::<FILE_ID_BOTH_DIR_INFO>();
+                let len = (*record).FileNameLength as usize / 2;
+                let name = std::slice::from_raw_parts(std::ptr::addr_of!((*record).FileName).cast::<u16>(), len);
+                (name, (*record).FileAttributes, (*record).NextEntryOffset as usize)
+            };
+            if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
+                children.push(Child { name: OsString::from_wide(name), attributes });
+            }
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+    }
+}
+
+/// Deletes the blobs of this adapter's older drivers and their emptied
+/// folders ([`remove_older_drivers`]) on a thread of its own below normal
 /// priority, and says what that freed.
 fn remove_older_drivers_later(root: PathBuf, identity: WindowsIdentity) {
     let spawned = std::thread::Builder::new().name("larp-pipeline-blobs-old".into()).spawn(move || {
@@ -302,12 +654,14 @@ fn remove_older_drivers_later(root: PathBuf, identity: WindowsIdentity) {
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
-        let (folders, bytes) = remove_older_drivers(&root, identity);
-        if folders > 0 {
+        let removed = remove_older_drivers(&root, identity);
+        if removed.files > 0 || removed.folders > 0 {
             tracing::info!(
-                folders,
-                mb = bytes >> 20,
-                "pipeline blobs: deleted the folders of this GPU's older drivers, whose blobs it refuses"
+                folders = removed.folders,
+                files = removed.files,
+                mb = removed.bytes >> 20,
+                left = removed.left.len(),
+                "pipeline blobs: deleted the blobs of this GPU's older drivers, which it refuses, and their emptied folders"
             );
         }
     });
