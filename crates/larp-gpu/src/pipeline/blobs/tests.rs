@@ -533,3 +533,93 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// The folder `identity` keeps its entries in, made with one entry of
+/// `len` bytes.
+fn folder_of(root: &Path, identity: WindowsIdentity, len: usize) -> PathBuf {
+    let dir = root.join(native_folder(identity.adapter, identity.driver, identity.pix));
+    let entry = path_of(&dir, PSO);
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(entry, vec![7u8; len]).unwrap();
+    dir
+}
+
+/// The native folder's name is written out here, so that a change to how
+/// it is put together cannot move every user's entries unseen.
+#[test]
+fn the_store_keeps_its_entries_in_the_native_folder_as_named_before() {
+    let adapter = "a1".repeat(32);
+    let plain = format!("blobs-windows-v1-{adapter}-000000000000000a-plain");
+    assert_eq!(native_folder(A.adapter, A.driver, false), plain);
+    assert_eq!(
+        native_folder(A.adapter, A.driver, true),
+        format!("blobs-windows-v1-{adapter}-000000000000000a-pix")
+    );
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let folder = scratch.0.join(plain);
+    assert_eq!(store.entries.as_deref(), Some(folder.as_path()));
+}
+
+#[test]
+fn only_this_adapters_older_drivers_folders_in_this_mode_are_deleted() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let current = folder_of(root, A, 10);
+    let older = folder_of(root, WindowsIdentity { driver: 9, ..A }, 100);
+    let oldest = folder_of(root, WindowsIdentity { driver: 1, ..A }, 1000);
+    let newer = folder_of(root, WindowsIdentity { driver: 11, ..A }, 10);
+    let other_adapter = folder_of(
+        root,
+        WindowsIdentity {
+            adapter: [0xB2; 32],
+            driver: 9,
+            ..A
+        },
+        10,
+    );
+    let other_mode = folder_of(
+        root,
+        WindowsIdentity {
+            driver: 9,
+            pix: true,
+            ..A
+        },
+        10,
+    );
+    let mut kept = vec![current, newer, other_adapter, other_mode];
+    // Names that only look like an older driver's folder, and the legacy folders.
+    let (before, after) = native_folder_around_driver(A.adapter, A.pix);
+    for name in [
+        format!("{before}000000000000009{after}"),
+        format!("{before}000000000000000g{after}"),
+        format!("{before}000000000000000A{after}"),
+        format!("{before}0000000000000009{after}-copy"),
+        format!("x{before}0000000000000009{after}"),
+        "blobs".to_owned(),
+        "blobs-pix".to_owned(),
+    ] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("ab")).unwrap();
+        fs::write(dir.join("ab").join("cd"), b"kept").unwrap();
+        kept.push(dir);
+    }
+    // A file under an older driver's folder name is not a folder of ours.
+    let file = root.join(format!("{before}0000000000000002{after}"));
+    fs::write(&file, b"not a folder").unwrap();
+    kept.push(file);
+
+    assert_eq!(remove_older_drivers(root, A), (2, 1100));
+    assert!(!older.exists(), "an older driver's folder must be deleted");
+    assert!(!oldest.exists(), "every older driver's folder must be deleted");
+    for path in &kept {
+        assert!(path.exists(), "{} must be kept", path.display());
+    }
+    assert_eq!(remove_older_drivers(root, A), (0, 0), "nothing is left to delete");
+}
+
+#[test]
+fn a_pipelines_folder_that_cannot_be_read_deletes_nothing() {
+    let scratch = Scratch::new();
+    assert_eq!(remove_older_drivers(&scratch.0.join("missing"), A), (0, 0));
+}
