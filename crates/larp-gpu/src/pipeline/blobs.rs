@@ -176,16 +176,26 @@ fn native_folder_around_driver(adapter: [u8; 32], pix: bool) -> (String, &'stati
 }
 
 /// Deletes the native Windows entry folders under `root` that an older
-/// driver of this adapter made in this PIX mode, and gives how many it
-/// deleted and their bytes. The host refuses every blob in them
+/// driver of this adapter made in this PIX mode, if each holds nothing but
+/// what the blob store keeps there, and gives how many it deleted and
+/// their bytes. The host refuses every blob in them
 /// (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), so they are only disk space,
 /// several GB each, and every driver update left one behind (#5223).
 ///
 /// Only a folder whose whole name is one [`native_folder`] gives, for
-/// this adapter and mode and a lower driver version, is touched: the
+/// this adapter and mode and a lower driver version, is looked at: the
 /// current driver's, a newer one's (a driver rolled back), another
 /// adapter's or mode's, the legacy `blobs` folders and anything else
-/// under `root` are kept. A link is not followed.
+/// under `root` are kept. Such a folder is deleted only if all it holds is
+/// the store's ([`owned_bytes`]); with anything else in it, it is kept
+/// whole and said so. It is deleted with `std::fs::remove_dir_all`, which
+/// works from the folder's own handle and removes a link, never what it
+/// points to, so the deletion stays inside the folder that was looked at.
+///
+/// A pipelines folder shared by two Windows installations or two PCs
+/// whose GPUs give the same adapter key, on different drivers, loses the
+/// older driver's pipelines at each start on the newer one: the setup
+/// guide says to give each its own pipelines folder.
 fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> (usize, u64) {
     let (before, after) = native_folder_around_driver(identity.adapter, identity.pix);
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -198,7 +208,7 @@ fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> (usize, u64) 
             .to_str()
             .and_then(|name| name.strip_prefix(before.as_str()))
             .and_then(|rest| rest.strip_suffix(after))
-            .filter(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .filter(|hex| lower_hex(hex, 16))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         else {
             continue;
@@ -206,36 +216,79 @@ fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> (usize, u64) 
         if driver >= identity.driver || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let path = entry.path();
-        let bytes = tree_bytes(&path);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {
-                removed.0 += 1;
-                removed.1 += bytes;
-            }
-            Err(error) => tracing::debug!(
-                folder = %path.display(),
-                %error,
-                "pipeline blobs: an older driver's folder is not deleted"
+        let folder = entry.path();
+        match owned_bytes(&folder) {
+            Ok(bytes) => match std::fs::remove_dir_all(&folder) {
+                Ok(()) => {
+                    removed.0 += 1;
+                    removed.1 += bytes;
+                }
+                Err(error) => tracing::debug!(
+                    folder = %folder.display(),
+                    %error,
+                    "pipeline blobs: an older driver's folder is not deleted"
+                ),
+            },
+            Err(foreign) => tracing::info!(
+                folder = %folder.display(),
+                holds = %foreign.display(),
+                "pipeline blobs: an older driver's folder is kept, it holds what is not the store's"
             ),
         }
     }
     removed
 }
 
-/// The bytes of the files under `dir`, links not followed.
-fn tree_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+/// The bytes of what `folder`, an older driver's, holds if all of it is
+/// the blob store's, none of it a link: two-digit folders ([`path_of`])
+/// of entries and their temporary files ([`is_entry_file`]), and the warm
+/// manifest's files (`super::manifest::is_own_file`). Otherwise the first
+/// thing found that is not, or that could not be read.
+fn owned_bytes(folder: &Path) -> Result<u64, PathBuf> {
+    let mut bytes = 0;
+    for child in std::fs::read_dir(folder).map_err(|_| folder.to_owned())? {
+        let child = child.map_err(|_| folder.to_owned())?;
+        let is_dir = child.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir && child.file_name().to_str().is_some_and(|name| lower_hex(name, 2)) {
+            let path = child.path();
+            for file in std::fs::read_dir(&path).map_err(|_| path.clone())? {
+                bytes += own_file_bytes(&file.map_err(|_| path.clone())?, is_entry_file)?;
+            }
+        } else {
+            bytes += own_file_bytes(&child, super::manifest::is_own_file)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// `entry`'s bytes if it is a file, not a link, whose name `own` takes;
+/// its path otherwise.
+fn own_file_bytes(entry: &std::fs::DirEntry, own: fn(&str) -> bool) -> Result<u64, PathBuf> {
+    let file = entry.file_type().is_ok_and(|kind| kind.is_file());
+    match entry.metadata() {
+        Ok(meta) if file && entry.file_name().to_str().is_some_and(own) => Ok(meta.len()),
+        _ => Err(entry.path()),
+    }
+}
+
+/// Whether `text` is `len` lower-case hex digits.
+fn lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `name` is the name of an entry's file in its two-digit folder
+/// ([`path_of`]: the 30 hex digits after the first two), or of the
+/// temporary file of a write ([`tmp_path`]) that a killed run left.
+fn is_entry_file(name: &str) -> bool {
+    let Some((entry, rest)) = name.split_at_checked(30) else {
+        return false;
     };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
-            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |m| m.len()),
-            _ => 0,
-        })
-        .sum()
+    lower_hex(entry, 30)
+        && (rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Deletes the folders of this adapter's older drivers
@@ -992,6 +1045,12 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+/// The temporary name beside an entry's `path` that [`write`] writes it to
+/// first: the process id and `.tmp` after it.
+fn tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("{}.tmp", std::process::id()))
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
@@ -1001,7 +1060,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = tmp_path(&path);
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
