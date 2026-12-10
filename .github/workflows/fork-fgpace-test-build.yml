@@ -1,0 +1,96 @@
+# Fork only (never for upstream): the frame generation pacing test build.
+# This branch is upstream main + the midframe pacer for 3x to 6x + the
+# present-queue pull request's head merged in + a test-only rotation of
+# rates and pacers with a row per present. Release build, as the release
+# package's larp.exe, with the replacement shaders it compiles.
+name: Fork FG pacing test build
+
+on:
+  push:
+    branches: [claude/project-thread-5ib13y]
+    paths:
+      - .github/workflows/fork-fgpace-test-build.yml
+      - crates/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-fgpace-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Release build
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install the repository's Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fgpace-release
+
+      # The log's first line names the commit; set it so a checkout's line
+      # endings can never make it read "-dirty".
+      - name: Build the release binary
+        shell: bash
+        run: |
+          export LARP_COMMIT="$(git rev-parse HEAD | cut -c1-12)"
+          echo "LARP_COMMIT=$LARP_COMMIT"
+          cargo build --release -p larp
+
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/release/larp.exe out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          $hash = (Get-FileHash out/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item out/larp.exe).Length
+          $commit = (git rev-parse HEAD).Substring(0, 12)
+          "fgpace test build $commit : larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath out/larp.exe.sha256.txt
+          "shader-replace: $((Get-ChildItem out/shader-replace -File).Count) files" | Tee-Object -Append -FilePath out/larp.exe.sha256.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: fgpace-test-build
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  tests:
+    name: larp-gpu unit tests
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fgpace-tests
+      - name: Midframe pacer, test rotation and present queue tests
+        run: |
+          cargo test -p larp-gpu --lib midframe
+          cargo test -p larp-gpu --lib fgab
+          cargo test -p larp-gpu --lib present_queue
+      - name: Every larp-gpu library test
+        run: cargo test -p larp-gpu --lib
+      - name: Diagnostics feature check
+        run: cargo check -p larp-gpu --features diagnostics
