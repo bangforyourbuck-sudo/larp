@@ -1272,8 +1272,8 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        Opt, Pick, State, applying, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        menu, parse, put, state,
     };
 
     #[test]
