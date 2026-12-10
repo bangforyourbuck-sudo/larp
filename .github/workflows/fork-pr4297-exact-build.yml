@@ -66,8 +66,11 @@ jobs:
         if: matrix.patch != ''
         shell: bash
         run: |
-          git apply --index --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          # Into the index (the repository's line endings), then out to the
+          # working tree as this checkout writes files.
+          git apply --cached --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
           rm -rf fork-files
+          git checkout -- .
           git diff --cached --stat
 
       - name: Nothing else changed
@@ -147,8 +150,9 @@ jobs:
         if: matrix.patch != ''
         shell: bash
         run: |
-          git apply --index --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          git apply --cached --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
           rm -rf fork-files
+          git checkout -- .
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
