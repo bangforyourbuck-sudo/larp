@@ -586,7 +586,10 @@ impl State {
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        LONGEST_NS[0].fetch_max(ns, Relaxed);
+        slow_call("commit", len, ns);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -597,6 +600,7 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
+        add(COMMIT_BYTES, len as u64);
         COMMITTED.fetch_add(len as u64, Relaxed);
         true
     }
@@ -617,7 +621,10 @@ impl State {
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, ns);
+        LONGEST_NS[1].fetch_max(ns, Relaxed);
+        slow_call("decommit", len, ns);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -628,6 +635,7 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
+        add(DECOMMIT_BYTES, len as u64);
         COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
@@ -1046,12 +1054,41 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// Bytes the system's commits and decommits covered.
+const COMMIT_BYTES: usize = 29;
+const DECOMMIT_BYTES: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// The longest single commit and decommit call since the last line, in nanoseconds.
+static LONGEST_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The process's count of page faults at the last line (it wraps at 32 bits).
+static FAULTS_BEFORE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A commit or decommit call of [`SLOW_CALL_NS`] or more: said with its time, so that it can be
+/// matched to a long gap between presents.
+const SLOW_CALL_NS: u64 = 1_000_000;
+
+fn slow_call(what: &str, len: usize, ns: u64) {
+    if ns >= SLOW_CALL_NS {
+        tracing::debug!("streamed memory arena: one {what} of {} KB took {:.2} ms", len >> 10, ns as f64 / 1e6);
+    }
+}
+
+/// The process's page faults since it started, as the system counts them (soft and hard, of every
+/// thread and every range, not the arena's alone); it wraps at 32 bits.
+fn process_page_faults() -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a plain-data out structure of the size given; the pseudo handle of this process.
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let done = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    done.then_some(c.PageFaultCount)
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1291,6 +1328,25 @@ pub(crate) fn line(frames: f64) {
         mb(texture_pages),
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
+    );
+    let [longest_commit, longest_decommit] = [0, 1].map(|i| LONGEST_NS[i].swap(0, Relaxed) as f64 / 1e6);
+    let faults = process_page_faults().map(|now| {
+        let before = FAULTS_BEFORE.swap(u64::from(now), Relaxed);
+        if before == u64::MAX { 0 } else { now.wrapping_sub(before as u32) }
+    });
+    tracing::debug!(
+        "streamed memory arena churn since the last line ({:.0} frames): committed {:.2} MB in {} calls, decommitted \
+         {:.2} MB in {} calls, {:.3} ms in them in all; the longest commit {:.3} ms, the longest decommit {:.3} ms; \
+         the process's page faults (every thread, every range) {}",
+        frames,
+        mb(n[COMMIT_BYTES]),
+        n[COMMITS],
+        mb(n[DECOMMIT_BYTES]),
+        n[DECOMMITS],
+        n[SYSTEM_NS] as f64 / 1e6,
+        longest_commit,
+        longest_decommit,
+        faults.map_or_else(|| "unknown".to_owned(), |f| f.to_string()),
     );
 }
 
