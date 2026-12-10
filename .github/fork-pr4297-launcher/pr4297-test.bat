@@ -110,12 +110,15 @@ if not exist "%TGAME%\game_scarlett_master.exe" (
     exit /b 1
 )
 
-rem A copy of the bin folder for the builds, so the normal bin folder is
-rem untouched. Each run copies its build's larp.exe in; the program keeps
-rem its name larp.exe, which the NVIDIA driver profile needs.
-if not exist "%TROOT%\bin-pr4297\" (
-    echo Copying the bin folder to bin-pr4297, once. This takes a few seconds.
-    xcopy "%TROOT%\bin" "%TROOT%\bin-pr4297\" /E /I /Q /Y >nul
+rem Copies of the bin folder for the builds, so the normal bin folder is
+rem untouched: bin-pr4297 for the pull request's head (and the resize run,
+rem last), bin-pr4297-main for main. The NVIDIA driver keeps its own
+rem pipeline cache per larp.exe copy, so each build keeps its own copy, and
+rem each gets a warm-up start before it is measured. The program keeps its
+rem name larp.exe, which the NVIDIA driver profile needs.
+for %%B in (bin-pr4297 bin-pr4297-main) do if not exist "%TROOT%\%%B\" (
+    echo Copying the bin folder to %%B, once. This takes a few seconds.
+    xcopy "%TROOT%\bin" "%TROOT%\%%B\" /E /I /Q /Y >nul
 )
 
 rem The helper that watches each run: it waits until the game's world is
@@ -132,9 +135,10 @@ if errorlevel 1 (
 
 :menu
 cls
-echo PR 4297 test: 6 runs. Every run closes the game by itself.
+echo PR 4297 test: 7 runs. Every run closes the game by itself.
 echo.
 call :show 0 "warm-up of the pull request's build, translates shaders once"
+call :show 6 "warm-up of main's build"
 call :show 1 "upstream main"
 call :show 2 "pull request 4297, exact head"
 call :show 3 "pull request 4297, exact head"
@@ -142,7 +146,7 @@ call :show 4 "upstream main"
 call :show 5 "resize check: the picture changes size every 10 seconds"
 echo.
 set "TNEXT="
-for %%N in (0 1 2 3 4 5) do if not defined TNEXT if not exist "%TROOT%\logs\pr4297-run%%N.ok" set "TNEXT=%%N"
+for %%N in (0 6 1 2 3 4 5) do if not defined TNEXT if not exist "%TROOT%\logs\pr4297-run%%N.ok" set "TNEXT=%%N"
 if not defined TNEXT goto alldone
 set "TPICK="
 set /p "TPICK=Press Enter to start run %TNEXT% (or type a run number to redo it, Q to quit): "
@@ -186,6 +190,12 @@ if "%1"=="0" (
     set "TSETTLE=0"
     set "TMEASURE=120"
 )
+if "%1"=="6" (
+    set "TSIDE=main"
+    set "TPMON="
+    set "TSETTLE=0"
+    set "TMEASURE=120"
+)
 if "%1"=="1" set "TSIDE=main"
 if "%1"=="2" set "TSIDE=head"
 if "%1"=="3" set "TSIDE=head"
@@ -195,6 +205,8 @@ if "%1"=="5" (
     set "TWAITFOR=testsize done"
 )
 if not defined TSIDE exit /b 0
+set "TBIN=%TROOT%\bin-pr4297"
+if "%TSIDE%"=="main" set "TBIN=%TROOT%\bin-pr4297-main"
 set "TLOG=%TROOT%\logs\pr4297-run%1.log"
 set "TPMCSV=%TROOT%\logs\pr4297-run%1-presentmon.csv"
 set "TMARKS=%TROOT%\logs\pr4297-run%1-markers.csv"
@@ -209,10 +221,11 @@ if not defined TSIDE exit /b 0
 if exist "%TROOT%\logs\pr4297-run%1.ok" del "%TROOT%\logs\pr4297-run%1.ok"
 for %%F in ("%TPMCSV%" "%TMARKS%" "%TEXE%" "%TGO%") do if exist "%%~F" del "%%~F"
 
-rem This run's build into the bin copy, checked against the build's own
-rem checksum file.
-copy /Y "%TBUILD%\%TSIDE%\larp.exe" "%TROOT%\bin-pr4297\larp.exe" >nul
-powershell -NoProfile -Command "$want = ((Get-Content -LiteralPath '%TBUILD%\%TSIDE%\larp.exe.sha256.txt' -Raw) -split 'SHA-256 ')[1].Substring(0,64); $got = (Get-FileHash -Algorithm SHA256 -LiteralPath '%TROOT%\bin-pr4297\larp.exe').Hash; Set-Content -LiteralPath '%TEXE%' -Value ('%TSIDE% ' + $got); if ($got -ne $want) { exit 1 }"
+rem This run's build in its bin copy (copied only when it is not there
+rem yet), checked against the build's own checksum file.
+call :exeok
+if errorlevel 1 copy /Y "%TBUILD%\%TSIDE%\larp.exe" "%TBIN%\larp.exe" >nul
+call :exeok
 if errorlevel 1 (
     echo ERROR: the copied larp.exe is not the %TSIDE% build. Tell Claude what this window says.
     pause
@@ -289,7 +302,7 @@ set "TWAITARG=none"
 if defined TWAITFOR set "TWAITARG=%TWAITFOR%"
 start "" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%TWATCH%" -Log "%TLOG%" -Markers "%TMARKS%" -Settle %TSETTLE% -Measure %TMEASURE% -Go "%TGOARG%" -WaitFor "%TWAITARG%"
 echo Starting the game...
-"%TROOT%\bin-pr4297\larp.exe" run "%TGAME%\game_scarlett_master.exe" --execute > "%TLOG%" 2>&1
+"%TBIN%\larp.exe" run "%TGAME%\game_scarlett_master.exe" --execute > "%TLOG%" 2>&1
 
 echo.
 echo The game has closed.
@@ -308,6 +321,11 @@ echo OK: run %1 is done.
 echo.
 pause
 exit /b 0
+
+:exeok
+rem Errorlevel 0 when the bin copy's larp.exe is this run's build.
+powershell -NoProfile -Command "$want = ((Get-Content -LiteralPath '%TBUILD%\%TSIDE%\larp.exe.sha256.txt' -Raw) -split 'SHA-256 ')[1].Substring(0,64); $got = (Get-FileHash -Algorithm SHA256 -LiteralPath '%TBIN%\larp.exe').Hash; Set-Content -LiteralPath '%TEXE%' -Value ('%TSIDE% ' + $got); if ($got -ne $want) { exit 1 }"
+exit /b %errorlevel%
 
 :waitwatch
 rem The watcher writes its last line once the game is gone.
