@@ -1398,6 +1398,9 @@ static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// unset defaults to on under Wine/Proton where drivers such as RADV expose a
 /// single graphics queue, and off on native Windows).
 fn midframe_on() -> bool {
+    if let Some(forced) = crate::fgab::midframe() {
+        return forced;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
         Some("1") => true,
@@ -1614,6 +1617,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         }
         let place = p.mid.place(shown);
         let before = p.sent;
+        crate::fgab::how(b'm');
         p.show(host, shown);
         if p.sent > before {
             p.mid.push_observe(p.sent, place, true);
@@ -1902,6 +1906,11 @@ impl Presenting {
             }
         }
         if ran {
+            let place = match shown {
+                Shown::Generated(i) => i,
+                Shown::Kept => pictures.generated.len(),
+            };
+            crate::fgab::picture(place, pictures.generated.len(), on_queue.is_some());
             self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
         }
     }
@@ -1987,6 +1996,7 @@ impl Presenting {
                 }
             }
         }
+        crate::fgab::presenting();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         if let Some(turn) = turn {
@@ -2012,6 +2022,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    crate::fgab::how(b'c');
                     self.show(host, Shown::Kept);
                 }
             }
@@ -2720,6 +2731,7 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    crate::fgab::tick();
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -3055,6 +3067,7 @@ pub(crate) fn present(
             WAITING.notify_one();
             return true;
         }
+        crate::fgab::how(b'f');
         p.show(host, Shown::Kept);
         return true;
     }
@@ -3064,6 +3077,7 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
+    crate::fgab::generated();
     if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
         // All of them wait (the first as soon as it can be shown), timed by
         // [`pacer`] once the card has made them.
@@ -3087,10 +3101,12 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
+    crate::fgab::how(b'p');
     p.show(host, Shown::Generated(0));
     if midframe_on() {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
+        crate::fgab::armed(prev, &p.mid.targets, &p.mid.splits);
         if p.sent > before {
             p.mid.push_observe(p.sent, 0, false);
             MIDFRAME_TARGET.store(target, Release);
@@ -3275,6 +3291,7 @@ fn pacer() {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let (before, place) = (p.sent, p.mid.place(shown));
+                        crate::fgab::how(b't');
                         p.show(host, shown);
                         if midframe_on() {
                             MIDFRAME_TARGET.store(0, Release);

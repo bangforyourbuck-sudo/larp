@@ -17572,6 +17572,7 @@ impl Host {
                         }
                     }
                 }
+                crate::fgab::presenting();
                 presented(p.swap_chain.Present(0, present_flags()));
                 if let Some(turn) = turn {
                     turn.presented();

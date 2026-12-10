@@ -52,6 +52,8 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 mod present_queue;
+/// Fork test build only: frame generation's variants in turn.
+mod fgab;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
