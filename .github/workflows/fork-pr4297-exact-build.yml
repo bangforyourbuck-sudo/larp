@@ -68,7 +68,8 @@ jobs:
         run: |
           # Into the index (the repository's line endings), then out to the
           # working tree as this checkout writes files.
-          git apply --cached --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          tr -d '\r' < "fork-files/.github/fork-pr4297/${{ matrix.patch }}" > "$RUNNER_TEMP/switch.patch"
+          git apply --cached --whitespace=nowarn "$RUNNER_TEMP/switch.patch"
           rm -rf fork-files
           git checkout -- .
           git diff --cached --stat
@@ -150,7 +151,8 @@ jobs:
         if: matrix.patch != ''
         shell: bash
         run: |
-          git apply --cached --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          tr -d '\r' < "fork-files/.github/fork-pr4297/${{ matrix.patch }}" > "$RUNNER_TEMP/switch.patch"
+          git apply --cached --whitespace=nowarn "$RUNNER_TEMP/switch.patch"
           rm -rf fork-files
           git checkout -- .
       - uses: dtolnay/rust-toolchain@stable
