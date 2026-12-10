@@ -161,13 +161,113 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     }
 }
 
+/// The folder of the native Windows entries of this adapter, driver and
+/// PIX mode.
+fn native_folder(adapter: [u8; 32], driver: u64, pix: bool) -> String {
+    let (before, after) = native_folder_around_driver(adapter, pix);
+    format!("{before}{driver:016x}{after}")
+}
+
+/// What a [`native_folder`] name holds before its driver (16 hex digits)
+/// and after it.
+fn native_folder_around_driver(adapter: [u8; 32], pix: bool) -> (String, &'static str) {
+    let adapter = blake3::Hash::from_bytes(adapter);
+    (format!("blobs-windows-v1-{adapter}-"), if pix { "-pix" } else { "-plain" })
+}
+
+/// Deletes the native Windows entry folders under `root` that an older
+/// driver of this adapter made in this PIX mode, and gives how many it
+/// deleted and their bytes. The host refuses every blob in them
+/// (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), so they are only disk space,
+/// about 6 GB each, and every driver update left one behind (#5223).
+///
+/// Only a folder whose whole name is one [`native_folder`] gives, for
+/// this adapter and mode and a lower driver version, is touched: the
+/// current driver's, a newer one's (a driver rolled back), another
+/// adapter's or mode's, the legacy `blobs` folders and anything else
+/// under `root` are kept. A link is not followed.
+fn remove_older_drivers(root: &Path, identity: WindowsIdentity) -> (usize, u64) {
+    let (before, after) = native_folder_around_driver(identity.adapter, identity.pix);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    let mut removed = (0, 0);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(driver) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(before.as_str()))
+            .and_then(|rest| rest.strip_suffix(after))
+            .filter(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        else {
+            continue;
+        };
+        if driver >= identity.driver || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = tree_bytes(&path);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                removed.0 += 1;
+                removed.1 += bytes;
+            }
+            Err(error) => tracing::debug!(
+                folder = %path.display(),
+                %error,
+                "pipeline blobs: an older driver's folder is not deleted"
+            ),
+        }
+    }
+    removed
+}
+
+/// The bytes of the files under `dir`, links not followed.
+fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Deletes the folders of this adapter's older drivers
+/// ([`remove_older_drivers`]) on a thread of its own below normal
+/// priority, and says what that freed.
+fn remove_older_drivers_later(root: PathBuf, identity: WindowsIdentity) {
+    let spawned = std::thread::Builder::new().name("larp-pipeline-blobs-old".into()).spawn(move || {
+        // Below the title's threads and ours that it waits for.
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let (folders, bytes) = remove_older_drivers(&root, identity);
+        if folders > 0 {
+            tracing::info!(
+                folders,
+                mb = bytes >> 20,
+                "pipeline blobs: deleted the folders of this GPU's older drivers, whose blobs it refuses"
+            );
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::debug!(%error, "pipeline blobs: no thread to delete older drivers' folders");
+    }
+}
+
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(native_folder(identity.adapter, identity.driver, identity.pix)))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -206,6 +306,9 @@ fn store() -> Option<&'static Store> {
         let store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            if let Some(identity) = native.copied().flatten() {
+                remove_older_drivers_later(dir.clone(), identity);
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
