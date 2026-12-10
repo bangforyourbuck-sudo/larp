@@ -1,0 +1,28 @@
+# Fork only (never for upstream): runs the PR 4297 test launcher's watcher
+# (the PowerShell part at the end of pr4297-test.bat) against a stand-in
+# game window on Windows, as the launcher starts it.
+name: Fork PR 4297 launcher watcher test
+
+on:
+  push:
+    branches: [claude/project-thread-bqchil]
+    paths:
+      - .github/workflows/fork-pr4297-watcher-test.yml
+      - .github/fork-pr4297-launcher/pr4297-test.bat
+      - .github/fork-pr4297-launcher/watcher-test/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watcher:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/fork-pr4297-launcher
+      - name: Watcher against a stand-in game
+        shell: cmd
+        run: call .github\fork-pr4297-launcher\watcher-test\run.cmd
