@@ -1,0 +1,299 @@
+From 71b9f30d98332aa7fde06ba7e421745bc8fa7990 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 19:12:24 +0000
+Subject: [PATCH] test(fork): force swap chain sizes and FG counts at set times
+ (LARP_TEST_STEPS), never for upstream
+
+---
+ crates/larp-gpu/src/host.rs     |   2 +
+ crates/larp-gpu/src/lib.rs      |   2 +
+ crates/larp-gpu/src/testsize.rs | 251 ++++++++++++++++++++++++++++++++
+ 3 files changed, 255 insertions(+)
+ create mode 100644 crates/larp-gpu/src/testsize.rs
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 76cde83..f04c7b9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17146,6 +17146,8 @@ impl Host {
+             .collect();
+         let own = (desc.Width as u32, desc.Height);
+         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
++        // Fork test build only: a size forced at set times (`LARP_TEST_STEPS`).
++        let (width, height) = crate::testsize::size((width, height));
+         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+             static FIRST: std::sync::Once = std::sync::Once::new();
+             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 610db20..1845902 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -52,6 +52,8 @@ pub mod bvh;
+ pub mod dlss;
+ pub mod dlssfg;
+ mod present_queue;
++/// Fork test build only: the swap chain's size and the generated count forced at set times.
++mod testsize;
+ /// The programs of the title's depth of field, listed; nothing acts on them yet.
+ pub mod dof;
+ pub mod mfg;
+diff --git a/crates/larp-gpu/src/testsize.rs b/crates/larp-gpu/src/testsize.rs
+new file mode 100644
+index 0000000..6112f1c
+--- /dev/null
++++ b/crates/larp-gpu/src/testsize.rs
+@@ -0,0 +1,251 @@
++//! Fork test build only (never for upstream): forces the swap chain to other
++//! sizes, and frame generation to other counts, at set times in one run, so
++//! that the swap chain's resize (`ResizeBuffers`, with the present queue's
++//! `idle` before it) runs in the game with frame generation on. The title
++//! makes its back buffers once at its start and the output size is fixed
++//! for the run, so nothing else in the game resizes the swap chain. Nothing
++//! here runs unless `LARP_TEST_STEPS` is set.
++//!
++//! - `LARP_TEST_STEPS`: the steps, separated by commas: a size `WxH`, with
++//!   `@N` behind it for N-times frame generation (2 to 6) from then on, as
++//!   the settings menu's row asks for it (`crate::dlssfg::ask`).
++//!   `2560x1440@2,3840x2160@2,3840x2160@4`.
++//! - `LARP_TEST_STEP_SECONDS`: how long each step stays (3 to 120, default
++//!   10). After the last the picture's own size and the count asked for at
++//!   the start come back.
++//! - `LARP_TEST_GO`: a file whose appearance starts the first step (looked
++//!   for ten times a second), made by the test's launcher once the world
++//!   has been shown for a while.
++//!
++//! Each step's log line carries the performance counter's raw value, which
++//! a PresentMon capture with `--qpc_time` carries too.
++
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// A step: the swap chain's size and, if given, the frames generated to
++/// each of the title's (1: 2x).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct Step {
++    size: (u32, u32),
++    each: Option<u32>,
++}
++
++/// `LARP_TEST_STEPS`'s steps; entries that are none are left out.
++fn parse_steps(value: Option<&str>) -> Vec<Step> {
++    let Some(value) = value else { return Vec::new() };
++    value
++        .split([',', ' ', ';'])
++        .map(str::trim)
++        .filter(|entry| !entry.is_empty())
++        .filter_map(|entry| {
++            let (size, rate) = match entry.split_once('@') {
++                Some((size, rate)) => (size, Some(rate)),
++                None => (entry, None),
++            };
++            let (w, h) = size.split_once(['x', 'X'])?;
++            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
++            if !(320..=7680).contains(&w) || !(200..=4320).contains(&h) {
++                return None;
++            }
++            let each = match rate {
++                Some(rate) => {
++                    let rate = rate.trim().trim_end_matches(['x', 'X']).parse::<u32>().ok()?;
++                    if !(2..=6).contains(&rate) {
++                        return None;
++                    }
++                    Some(rate - 1)
++                }
++                None => None,
++            };
++            Some(Step { size: (w, h), each })
++        })
++        .collect()
++}
++
++fn parse_seconds(value: Option<&str>) -> u64 {
++    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (3..=120).contains(n)).unwrap_or(10)
++}
++
++struct Plan {
++    steps: Vec<Step>,
++    each: Duration,
++}
++
++fn plan() -> Option<&'static Plan> {
++    static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
++    PLAN.get_or_init(|| {
++        let env = |name: &str| std::env::var(name).ok();
++        let steps = parse_steps(env("LARP_TEST_STEPS").as_deref());
++        if steps.is_empty() {
++            return None;
++        }
++        let seconds = parse_seconds(env("LARP_TEST_STEP_SECONDS").as_deref());
++        let go = std::env::var_os("LARP_TEST_GO").filter(|p| !p.is_empty());
++        let names: Vec<String> = steps.iter().map(|s| name(*s)).collect();
++        tracing::info!(
++            target: "larp_gpu::testsize",
++            "testsize plan seconds={seconds} freq={} go={} steps={}",
++            frequency(),
++            if go.is_some() { "file" } else { "none (never starts)" },
++            names.join(",")
++        );
++        if let Some(go) = go {
++            let go = std::path::PathBuf::from(go);
++            let _ = std::thread::Builder::new().name("larp-testsize-go".into()).spawn(move || {
++                loop {
++                    if go.exists() {
++                        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++                        if state.started.is_none() {
++                            state.started = Some(Instant::now());
++                        }
++                        tracing::info!(target: "larp_gpu::testsize", "testsize go qpc={}", qpc());
++                        return;
++                    }
++                    std::thread::sleep(Duration::from_millis(100));
++                }
++            });
++        }
++        Some(Plan { steps, each: Duration::from_secs(seconds) })
++    })
++    .as_ref()
++}
++
++fn name(step: Step) -> String {
++    match step.each {
++        Some(each) => format!("{}x{}@{}", step.size.0, step.size.1, each + 1),
++        None => format!("{}x{}", step.size.0, step.size.1),
++    }
++}
++
++struct State {
++    /// When the go file was seen.
++    started: Option<Instant>,
++    /// The step taken last (its place in the plan).
++    taken: Option<usize>,
++    /// The count asked for before the first step, given back after the last.
++    asked_before: Option<u32>,
++    done: bool,
++}
++
++static STATE: Mutex<State> = Mutex::new(State { started: None, taken: None, asked_before: None, done: false });
++
++/// The step in turn `elapsed` after the start: its place, or `None` after
++/// the last.
++fn step_at(steps: usize, each: Duration, elapsed: Duration) -> Option<usize> {
++    let place = (elapsed.as_millis() / each.as_millis().max(1)) as usize;
++    (place < steps).then_some(place)
++}
++
++/// At each present of the title: the size the swap chain is to have, the
++/// picture's own (`natural`, as `crate::output_mode::for_planes` gives it)
++/// unless a step in turn names another.
++pub(crate) fn size(natural: (u32, u32)) -> (u32, u32) {
++    let Some(plan) = plan() else { return natural };
++    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(started) = state.started else { return natural };
++    if state.done {
++        return natural;
++    }
++    match step_at(plan.steps.len(), plan.each, started.elapsed()) {
++        Some(place) => {
++            let step = plan.steps[place];
++            if state.taken != Some(place) {
++                if state.taken.is_none() {
++                    state.asked_before = Some(crate::dlssfg::asked_count());
++                }
++                state.taken = Some(place);
++                let generated = step.each.map(crate::dlssfg::ask);
++                tracing::info!(
++                    target: "larp_gpu::testsize",
++                    "testsize step qpc={} turn={} of={} name={} width={} height={} natural={}x{} generated={}",
++                    qpc(),
++                    place + 1,
++                    plan.steps.len(),
++                    name(step),
++                    step.size.0,
++                    step.size.1,
++                    natural.0,
++                    natural.1,
++                    generated.map_or("unchanged".to_owned(), |g| g.to_string())
++                );
++            }
++            step.size
++        }
++        None => {
++            state.done = true;
++            if let Some(before) = state.asked_before {
++                crate::dlssfg::ask(before);
++            }
++            tracing::info!(
++                target: "larp_gpu::testsize",
++                "testsize done qpc={} size={}x{} generated_asked={}",
++                qpc(),
++                natural.0,
++                natural.1,
++                state.asked_before.map_or("unchanged".to_owned(), |g| g.to_string())
++            );
++            natural
++        }
++    }
++}
++
++/// The performance counter, as PresentMon's `--qpc_time` writes it.
++fn qpc() -> i64 {
++    let mut count = 0i64;
++    // SAFETY: a plain query into a local.
++    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
++    count
++}
++
++fn frequency() -> i64 {
++    let mut count = 0i64;
++    // SAFETY: a plain query into a local.
++    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut count) };
++    count
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn steps_parse_sizes_and_rates() {
++        assert_eq!(
++            parse_steps(Some("2560x1440@2, 3840x2160 ,1920X1080@4x")),
++            vec![
++                Step { size: (2560, 1440), each: Some(1) },
++                Step { size: (3840, 2160), each: None },
++                Step { size: (1920, 1080), each: Some(3) },
++            ]
++        );
++    }
++
++    #[test]
++    fn bad_steps_are_left_out() {
++        assert!(parse_steps(None).is_empty());
++        assert!(parse_steps(Some("")).is_empty());
++        assert_eq!(
++            parse_steps(Some("10x10,2560x1440@7,abc,2560x1440@1,1280x720@3")),
++            vec![Step { size: (1280, 720), each: Some(2) }]
++        );
++    }
++
++    #[test]
++    fn seconds_default_and_bounds() {
++        assert_eq!(parse_seconds(None), 10);
++        assert_eq!(parse_seconds(Some("2")), 10);
++        assert_eq!(parse_seconds(Some("15")), 15);
++        assert_eq!(parse_seconds(Some("121")), 10);
++    }
++
++    #[test]
++    fn steps_follow_each_other_then_end() {
++        let each = Duration::from_secs(10);
++        assert_eq!(step_at(3, each, Duration::from_millis(0)), Some(0));
++        assert_eq!(step_at(3, each, Duration::from_millis(9_999)), Some(0));
++        assert_eq!(step_at(3, each, Duration::from_millis(10_000)), Some(1));
++        assert_eq!(step_at(3, each, Duration::from_millis(29_999)), Some(2));
++        assert_eq!(step_at(3, each, Duration::from_millis(30_000)), None);
++    }
++}
+-- 
+2.43.0
+

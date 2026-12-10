@@ -1,0 +1,188 @@
+# Fork only (never for upstream): builds upstream larpcity/larp's current
+# main and pull request 4297's exact head as they are (nothing added), for an
+# in-game A/B on one PC, plus that head with a fork-only test switch
+# (.github/fork-pr4297/testsize.patch) that forces the swap chain to other
+# sizes at set times, for the resize check. Release builds, as the release
+# package's larp.exe, each with the replacement shaders it compiles.
+name: Fork PR 4297 exact builds
+
+on:
+  push:
+    branches: [claude/project-thread-bqchil]
+    paths:
+      - .github/workflows/fork-pr4297-exact-build.yml
+      - .github/fork-pr4297/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr4297-exact-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Release build (${{ matrix.side }})
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: main
+            sha: 5cd3b85d551cb953e7aec81ce65cd2028314d299
+            patch: ""
+          - side: head
+            sha: b8d28941d8caf0f70e4309b3ab55cc298df5d773
+            patch: ""
+          - side: resize
+            sha: b8d28941d8caf0f70e4309b3ab55cc298df5d773
+            patch: testsize.patch
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+
+      - name: Fork files (the test switch's patch)
+        if: matrix.patch != ''
+        uses: actions/checkout@v4
+        with:
+          path: fork-files
+          sparse-checkout: .github/fork-pr4297
+
+      - name: Confirm the checked-out commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log -1 --format='%H %s'
+
+      - name: Apply the fork-only test switch
+        if: matrix.patch != ''
+        shell: bash
+        run: |
+          git apply --index --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          rm -rf fork-files
+          git diff --cached --stat
+
+      - name: Nothing else changed
+        if: matrix.patch == ''
+        shell: bash
+        run: test -z "$(git status --porcelain)"
+
+      - name: Install the repository's Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: pr4297-${{ matrix.side }}
+
+      # The log's first line names the commit where the build has that line
+      # (main); set it so a checkout's line endings can never make it read
+      # "-dirty".
+      - name: Build the release binary
+        shell: bash
+        run: |
+          export LARP_COMMIT="$(echo '${{ matrix.sha }}' | cut -c1-12)"
+          cargo build --release -p larp
+
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/release/larp.exe out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          $hash = (Get-FileHash out/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item out/larp.exe).Length
+          $patch = if ("${{ matrix.patch }}") { " + fork test switch ${{ matrix.patch }}" } else { "" }
+          "${{ matrix.side }} ${{ matrix.sha }}${patch}: larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath out/larp.exe.sha256.txt
+          "shader-replace: $((Get-ChildItem out/shader-replace -File).Count) files" | Tee-Object -Append -FilePath out/larp.exe.sha256.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: side-${{ matrix.side }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  tests:
+    name: larp-gpu tests (${{ matrix.side }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: head
+            sha: b8d28941d8caf0f70e4309b3ab55cc298df5d773
+            patch: ""
+            filter: ""
+          - side: resize
+            sha: b8d28941d8caf0f70e4309b3ab55cc298df5d773
+            patch: testsize.patch
+            filter: testsize
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - name: Fork files (the test switch's patch)
+        if: matrix.patch != ''
+        uses: actions/checkout@v4
+        with:
+          path: fork-files
+          sparse-checkout: .github/fork-pr4297
+      - name: Apply the fork-only test switch
+        if: matrix.patch != ''
+        shell: bash
+        run: |
+          git apply --index --whitespace=nowarn "fork-files/.github/fork-pr4297/${{ matrix.patch }}"
+          rm -rf fork-files
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pr4297-tests-${{ matrix.side }}
+      - name: Present queue tests (the head's own, incl. the WARP queue test)
+        if: matrix.side == 'head'
+        run: cargo test -p larp-gpu --lib present_queue
+      - name: Every larp-gpu library test
+        if: matrix.side == 'head'
+        run: cargo test -p larp-gpu --lib
+      - name: The test switch's tests
+        if: matrix.filter != ''
+        run: cargo test -p larp-gpu --lib ${{ matrix.filter }}
+
+  bundle:
+    name: One zip with the three builds
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: pr4297-exact
+      - name: Name the folders
+        run: |
+          cd pr4297-exact
+          mv side-main main
+          mv side-head head
+          mv side-resize resize
+          cat main/larp.exe.sha256.txt head/larp.exe.sha256.txt resize/larp.exe.sha256.txt | tee checksums.txt
+          ls -lR | head -40
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr4297-exact-builds
+          path: pr4297-exact
+          retention-days: 7
+          if-no-files-found: error
