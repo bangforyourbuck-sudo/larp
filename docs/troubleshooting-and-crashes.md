@@ -193,6 +193,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
   - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `LARP_AUDIO_LOCK=1` (`#860`).
   - For shader-compile hitches while driving, launch with `LARP_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F9` panel.
+- **Audio Crackles and Plays Slow From the First Minute, NPCs and Cutscenes in Slow Motion ([#4068](https://github.com/larpcity/larp/issues/4068)):**
+  - Search `play.log` for `the title's short sleeps come back late`. That warning means the game's `Sleep(1)` to `Sleep(10)` calls return several milliseconds late on this PC: 7 to 8 ms in the #4068 reports, against about 2 ms on other PCs. The line gives the averages measured on yours.
+  - **AMD CPUs:** in the BIOS, set **Global C-state control** back to **Auto** (usually under *AMD CBS*). On two reporters' AMD systems (one with an RX 6800 XT) this fixed both the crackle and the slow motion.
+  - If that changes nothing, or the warning is there on another CPU, add `zip-logs`, your CPU and motherboard, and the warning line to #4068.
 
 ---
 

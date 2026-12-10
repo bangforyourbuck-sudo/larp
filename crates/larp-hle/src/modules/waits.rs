@@ -3,12 +3,18 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
+//! The title's `Sleep(1)` to `Sleep(10)` are also timed, always, to tell
+//! a machine whose short sleeps come back several milliseconds late
+//! ([`ShortSleeps`]): a warning in the log names it once.
+//!
 //! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
-use std::sync::OnceLock;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
@@ -33,10 +39,109 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    let timed = SHORT_SLEEP_MS.contains(&ms) && !SLOW_SLEEPS_TOLD.load(Relaxed);
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        let began = timed.then(Instant::now);
+        // SAFETY: plain wait.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        if let Some(began) = began {
+            short_sleep_returned(ms, began.elapsed());
+        }
     });
+}
+
+/// The sleeps that are timed: the few milliseconds of the title's polls
+/// and waits (not `Sleep(0)`, its spin on a fence's memory).
+const SHORT_SLEEP_MS: RangeInclusive<u32> = 1..=10;
+
+/// A short sleep that returns this much later than it asked is late. With
+/// the millisecond timer larp asks for (`runtime::use_console_timers`), a
+/// `Sleep(1)` takes 1.5 to 2.6 ms; on the machines of #4068 the title's short
+/// sleeps took 7 to 8 ms (`Sleep(1)` 8.1 ms, `Sleep(2)` 7.4 ms, `Sleep(4)`
+/// 8.2 ms on average).
+const LATE_BY: Duration = Duration::from_millis(3);
+
+/// Short sleeps judged together: one late sleep is a thread that waited
+/// for a processor, more than half of these is the machine's timer.
+const SHORT_SLEEP_WINDOW: u32 = 1000;
+
+/// Whether the warning has been written: then nothing more is timed.
+static SLOW_SLEEPS_TOLD: AtomicBool = AtomicBool::new(false);
+
+static SHORT_SLEEPS: Mutex<ShortSleeps> = Mutex::new(ShortSleeps::new());
+
+/// The title's short sleeps since the last window was judged.
+#[derive(Debug, PartialEq)]
+struct ShortSleeps {
+    calls: u32,
+    late: u32,
+    asked_ms: u64,
+    slept_us: u64,
+}
+
+/// A window of short sleeps more than half of which came back late.
+#[derive(Debug, PartialEq)]
+struct SlowSleeps {
+    calls: u32,
+    late: u32,
+    /// The milliseconds asked for and slept, on average.
+    asked_ms: f64,
+    slept_ms: f64,
+}
+
+impl ShortSleeps {
+    const fn new() -> Self {
+        Self {
+            calls: 0,
+            late: 0,
+            asked_ms: 0,
+            slept_us: 0,
+        }
+    }
+
+    /// A short sleep asked for `asked_ms` and took `slept`. At the end of a
+    /// window: the window, if it was slow; the next window starts empty.
+    fn note(&mut self, asked_ms: u32, slept: Duration) -> Option<SlowSleeps> {
+        self.calls += 1;
+        self.asked_ms += u64::from(asked_ms);
+        self.slept_us += slept.as_micros() as u64;
+        if slept > Duration::from_millis(u64::from(asked_ms)) + LATE_BY {
+            self.late += 1;
+        }
+        if self.calls < SHORT_SLEEP_WINDOW {
+            return None;
+        }
+        let window = std::mem::replace(self, Self::new());
+        (window.late * 2 > window.calls).then(|| SlowSleeps {
+            calls: window.calls,
+            late: window.late,
+            asked_ms: window.asked_ms as f64 / f64::from(window.calls),
+            slept_ms: window.slept_us as f64 / 1e3 / f64::from(window.calls),
+        })
+    }
+}
+
+/// The title's `Sleep(asked_ms)`, a short one, took `slept`.
+fn short_sleep_returned(asked_ms: u32, slept: Duration) {
+    let slow = SHORT_SLEEPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note(asked_ms, slept);
+    let Some(slow) = slow else { return };
+    if SLOW_SLEEPS_TOLD.swap(true, Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        "the title's short sleeps come back late: {} of its last {} Sleep(1) to Sleep(10) calls returned more than {} ms \
+         after the time they asked for ({:.1} ms asked, {:.1} ms slept on average). Crackling, slowed audio and slow motion \
+         from the first minute have come with sleeps like these (#4068). On two AMD systems, setting the BIOS option Global \
+         C-state control back to Auto fixed them; see docs/troubleshooting-and-crashes.md",
+        slow.late,
+        slow.calls,
+        LATE_BY.as_millis(),
+        slow.asked_ms,
+        slow.slept_ms,
+    );
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -186,6 +291,100 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    /// One full window of short sleeps: `late` of them slept `slept_late`,
+    /// the rest `slept_on_time`, all asking for `asked_ms`.
+    fn window(
+        sleeps: &mut ShortSleeps,
+        asked_ms: u32,
+        late: u32,
+        slept_late: Duration,
+        slept_on_time: Duration,
+    ) -> Option<SlowSleeps> {
+        for i in 0..SHORT_SLEEP_WINDOW - 1 {
+            let slept = if i < late { slept_late } else { slept_on_time };
+            assert_eq!(
+                sleeps.note(asked_ms, slept),
+                None,
+                "judged before the window ended"
+            );
+        }
+        let slept = if late == SHORT_SLEEP_WINDOW {
+            slept_late
+        } else {
+            slept_on_time
+        };
+        sleeps.note(asked_ms, slept)
+    }
+
+    #[test]
+    fn short_sleeps_that_return_on_time_are_not_slow() {
+        let mut sleeps = ShortSleeps::new();
+        // A healthy machine: Sleep(1) takes 1.5 to 2.6 ms.
+        let on_time = Duration::from_micros(2_600);
+        assert_eq!(window(&mut sleeps, 1, 0, on_time, on_time), None);
+        // A few threads that waited long for a processor.
+        let preempted = Duration::from_millis(30);
+        assert_eq!(window(&mut sleeps, 1, 100, preempted, on_time), None);
+        // The window was judged and the next one starts empty.
+        assert_eq!(sleeps, ShortSleeps::new());
+    }
+
+    #[test]
+    fn short_sleeps_of_a_late_timer_are_slow() {
+        // #4068: Sleep(1) took 8.1 ms on average.
+        let mut sleeps = ShortSleeps::new();
+        let slow = window(
+            &mut sleeps,
+            1,
+            SHORT_SLEEP_WINDOW,
+            Duration::from_micros(8_100),
+            Duration::ZERO,
+        )
+        .expect("a slow window");
+        assert_eq!(
+            (slow.calls, slow.late),
+            (SHORT_SLEEP_WINDOW, SHORT_SLEEP_WINDOW)
+        );
+        assert!((slow.asked_ms - 1.0).abs() < 1e-9);
+        assert!((slow.slept_ms - 8.1).abs() < 1e-9);
+        // Sleep(4) at 8.2 ms is late too: 4.2 ms past what it asked for.
+        let slow = window(
+            &mut sleeps,
+            4,
+            SHORT_SLEEP_WINDOW,
+            Duration::from_micros(8_200),
+            Duration::ZERO,
+        );
+        assert!(slow.is_some());
+    }
+
+    #[test]
+    fn late_is_more_than_three_ms_past_the_time_asked_for() {
+        let mut sleeps = ShortSleeps::new();
+        let just_on_time = Duration::from_millis(10 + 3);
+        assert_eq!(window(&mut sleeps, 10, 0, just_on_time, just_on_time), None);
+        let just_late = just_on_time + Duration::from_micros(1);
+        assert!(window(&mut sleeps, 10, SHORT_SLEEP_WINDOW, just_late, just_late).is_some());
+    }
+
+    #[test]
+    fn a_window_is_slow_only_when_more_than_half_is_late() {
+        let mut sleeps = ShortSleeps::new();
+        let (late, on_time) = (Duration::from_millis(8), Duration::from_millis(2));
+        let half = SHORT_SLEEP_WINDOW / 2;
+        assert_eq!(window(&mut sleeps, 1, half, late, on_time), None);
+        let slow = window(&mut sleeps, 1, half + 1, late, on_time).expect("a slow window");
+        assert_eq!(slow.late, half + 1);
+    }
+
+    #[test]
+    fn only_short_sleeps_are_timed() {
+        assert!(!SHORT_SLEEP_MS.contains(&0));
+        assert!(SHORT_SLEEP_MS.contains(&1));
+        assert!(SHORT_SLEEP_MS.contains(&10));
+        assert!(!SHORT_SLEEP_MS.contains(&16));
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {
