@@ -1,0 +1,66 @@
+# Fork only (never for upstream): builds a diagnostics larp.exe for the
+# in-game F7 check a reviewer asked for on the upstream F7 pull request
+# (fork branch claude/project-thread-kw60z8-f7, code head bd1976e). This
+# branch is v1.3.0 (f2d29fe) plus that pull request's two source files,
+# which apply to v1.3.0 unchanged, so the shader sources (and the shader
+# cache) match the installed v1.3.0 package.
+name: Fork F7 diagnostics test build
+
+on:
+  push:
+    branches: [claude/project-thread-8crljn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-f7-diag-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows diagnostics build (F7 check)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # Printed in play.log's header ("commit ..."), so the test log
+      # names the build.
+      LARP_COMMIT: f7-bd1976e-diag
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: f7-diag
+
+      - name: F7 unit test, with and without diagnostics
+        run: |
+          cargo test -p larp-hle --lib f7_switches_first_person_unless_frame_capture_is_on
+          cargo test -p larp-hle --lib --features diagnostics f7_switches_first_person_unless_frame_capture_is_on
+
+      - name: Build the diagnostics binary
+        run: cargo build --profile diag -p larp --features diagnostics
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/diag/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item target/diag/larp.exe).Length
+          "f7-bd1976e-diag larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/diag/larp.exe.sha256.txt
+
+      - name: Upload the test larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-f7-bd1976e-diag-test
+          path: |
+            target/diag/larp.exe
+            target/diag/larp.exe.sha256.txt
+          retention-days: 7
+          if-no-files-found: error
