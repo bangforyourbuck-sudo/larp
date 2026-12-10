@@ -1,0 +1,1449 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 6bf7434..1023ae9 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -172,6 +172,7 @@ fn look() -> (Option<Figures>, u64) {
+     });
+     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+     PLACED_SINCE.store(0, Relaxed);
++    RINGS_SINCE.store(0, Relaxed);
+     (l.frame, l.at) = (frame, Some(Instant::now()));
+     add(LOOKS, 1);
+     if l.figures.is_some_and(|f| f.used > f.target()) {
+@@ -284,6 +285,26 @@ const SHARE_UNDER: u64 = 10 << 30;
+ /// The bytes [`may_place`] allowed since the last look at the system.
+ static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+ 
++/// The bytes of frame generation rings made since the last look at the
++/// system (`crate::hudless`): one frame can make more than one ring, and the
++/// figures of the look do not have the ones made after it.
++static RINGS_SINCE: AtomicU64 = AtomicU64::new(0);
++
++/// The card's use and the target for a frame generation ring about to be
++/// made (`crate::hudless`): the use with the rings made since the frame's
++/// look. `None`: the system reports no figures.
++pub(crate) fn ring_figures() -> Option<(u64, u64)> {
++    // The look first: a new frame's look starts the count of rings anew.
++    let f = figures()?;
++    Some((f.used.saturating_add(RINGS_SINCE.load(Relaxed)), f.target()))
++}
++
++/// A frame generation ring of `bytes` was made: counted with the use until
++/// the next look at the system.
++pub(crate) fn ring_made(bytes: u64) {
++    RINGS_SINCE.fetch_add(bytes, Relaxed);
++}
++
+ // What was given up and what went past the target, since the last line.
+ const LOOKS: usize = 0;
+ const LOOKS_OVER: usize = 1;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 00676d0..420118b 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2210,15 +2210,8 @@ pub(crate) fn present(
+                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                     .collect();
+                 list.ResourceBarrier(&to_write);
+-                // The colour without the interface, read by the evaluation
+-                // (ours, a copy's destination at rest).
+-                if let Some(hudless) = &hudless {
+-                    list.ResourceBarrier(&[transition(
+-                        hudless,
+-                        D3D12_RESOURCE_STATE_COPY_DEST,
+-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                    )]);
+-                }
++                // The colour without the interface (`crate::hudless`) rests in
++                // `NON_PIXEL_SHADER_RESOURCE`, ready for the evaluation to read.
+                 zones.mark(list, feature.made_for.generator.card_name());
+                 match &feature.of {
+                     Of::Ngx(ngx) => {
+@@ -2308,13 +2301,6 @@ pub(crate) fn present(
+                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                     .collect();
+                 list.ResourceBarrier(&to_show);
+-                if let Some(hudless) = &hudless {
+-                    list.ResourceBarrier(&[transition(
+-                        hudless,
+-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                        D3D12_RESOURCE_STATE_COPY_DEST,
+-                    )]);
+-                }
+             }
+             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+         }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index b2e423f..a232f7d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15922,6 +15922,46 @@ fn present_back_end_transitions(
+     }
+ }
+ 
++/// How Streamline's `BUFFER_HUDLESS_COLOR` (and optional `BUFFER_UI_COLOR_AND_ALPHA`)
++/// is sourced for a present.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum StreamlineHudlessPlan {
++    None,
++    /// Single-plane `whole == true`: pre-composite copy matches `back` 1:1.
++    DirectSinglePlane,
++    /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
++    /// blit the pre-composite copy into an output-size ring target with `planes::record`.
++    BlitSinglePlane,
++    /// Multi-plane (`!over.is_empty()`): copy the clean base scene before `over`
++    /// blends and render `over` into a matching-size UI colour+alpha target.
++    MultiPlane,
++}
++
++fn streamline_hudless_plan(
++    streamline: bool,
++    over_empty: bool,
++    whole: bool,
++    has_single_copy: bool,
++    capture_wanted: bool,
++) -> StreamlineHudlessPlan {
++    if !streamline {
++        return StreamlineHudlessPlan::None;
++    }
++    if over_empty {
++        if !has_single_copy {
++            StreamlineHudlessPlan::None
++        } else if whole {
++            StreamlineHudlessPlan::DirectSinglePlane
++        } else {
++            StreamlineHudlessPlan::BlitSinglePlane
++        }
++    } else if capture_wanted {
++        StreamlineHudlessPlan::MultiPlane
++    } else {
++        StreamlineHudlessPlan::None
++    }
++}
++
+ #[cfg(test)]
+ mod present_back_transitions_tests {
+     use super::*;
+@@ -15940,6 +15980,35 @@ mod present_back_transitions_tests {
+         state
+     }
+ 
++    #[test]
++    fn streamline_hudless_plan_handles_scaled_single_plane_and_multi_plane() {
++        // Off when Streamline is inactive.
++        assert_eq!(streamline_hudless_plan(false, true, true, true, true), StreamlineHudlessPlan::None);
++        assert_eq!(streamline_hudless_plan(false, false, true, false, true), StreamlineHudlessPlan::None);
++        // Single-plane 1:1 present tags the pre-composite copy directly.
++        assert_eq!(
++            streamline_hudless_plan(true, true, true, true, true),
++            StreamlineHudlessPlan::DirectSinglePlane
++        );
++        // Single-plane scaled / aspect-viewport / exposure present blits the copy to output size.
++        assert_eq!(
++            streamline_hudless_plan(true, true, false, true, true),
++            StreamlineHudlessPlan::BlitSinglePlane
++        );
++        // Single-plane without a pre-composite copy tags nothing.
++        assert_eq!(streamline_hudless_plan(true, true, false, false, true), StreamlineHudlessPlan::None);
++        // Multi-plane captures base scene + over UI whenever HUD-less capture is wanted.
++        assert_eq!(
++            streamline_hudless_plan(true, false, true, false, true),
++            StreamlineHudlessPlan::MultiPlane
++        );
++        assert_eq!(
++            streamline_hudless_plan(true, false, false, false, true),
++            StreamlineHudlessPlan::MultiPlane
++        );
++        assert_eq!(streamline_hudless_plan(true, false, true, false, false), StreamlineHudlessPlan::None);
++    }
++
+     #[test]
+     fn skips_copy_dest_bounce_when_overlay_is_hidden() {
+         for whole in [false, true] {
+@@ -17299,6 +17368,62 @@ impl Host {
+             p.meter.frame(p.hwnd);
+             return Some(false);
+         }
++        // Under Streamline, consume the frame's single-plane HUD-less copy here
++        // (since `dlssfg::present` is bypassed) so `SHOWN` tracks presented
++        // textures and `PRESENT_SEQ` advances. Single-plane presents tag the
++        // copy directly when `whole` or blit it to `[width, height]` when
++        // scaled/exposure-adjusted; multi-plane presents copy the clean base
++        // plane and render `over` into a matching-size UI colour+alpha target.
++        let single_copy = if streamline { crate::hudless::presented(&shown.texture) } else { None };
++        let (hudless, single_blit, plane_hudless, plane_ui) = match streamline_hudless_plan(
++            streamline,
++            over.is_empty(),
++            whole,
++            single_copy.is_some(),
++            crate::hudless::wanted(),
++        ) {
++            StreamlineHudlessPlan::DirectSinglePlane => (single_copy, None, None, None),
++            StreamlineHudlessPlan::BlitSinglePlane => {
++                let dst = crate::hudless::plane_copy([width, height], format);
++                let blit = single_copy.zip(dst);
++                if blit.is_some() {
++                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                    if !ONCE.swap(true, Ordering::Relaxed) {
++                        tracing::info!(
++                            first = ?own,
++                            picture = ?(width, height),
++                            format = format.0,
++                            exposure = crate::planes::exposure_ev(),
++                            aspect_viewport = crate::planes::aspect_viewport([width, height]).is_some(),
++                            whole,
++                            "Streamline: scaled single-plane present — blitting HUD-less copy to output size"
++                        );
++                    }
++                }
++                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
++                (tagged, blit, None, None)
++            }
++            StreamlineHudlessPlan::MultiPlane => {
++                let made_hudless = crate::hudless::plane_copy([width, height], format);
++                let made_ui = made_hudless.as_ref().and_then(|_| crate::hudless::ui_target([width, height], format));
++                if made_hudless.is_some() {
++                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++                    if !ONCE.swap(true, Ordering::Relaxed) {
++                        tracing::info!(
++                            first = ?own,
++                            over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
++                            picture = ?(width, height),
++                            format = format.0,
++                            ui_format = made_ui.as_ref().map_or(0, |(_, f)| f.0),
++                            whole,
++                            "Streamline: multi-plane present — capturing base plane as HUD-less colour and over planes as UI colour+alpha"
++                        );
++                    }
++                }
++                (None, None, made_hudless, made_ui)
++            }
++            StreamlineHudlessPlan::None => (None, None, None, None),
++        };
+         // SAFETY: our swap chain, list and a live source texture.
+         unsafe {
+             let index = p.swap_chain.GetCurrentBackBufferIndex();
+@@ -17349,15 +17474,52 @@ impl Host {
+             if whole {
+                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                 list.CopyResource(&back, texture);
++                if let Some(hcopy) = &plane_hudless {
++                    list.ResourceBarrier(&[transition(hcopy, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                    list.CopyResource(hcopy, texture);
++                    list.ResourceBarrier(&[transition(hcopy, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
++                    copy.keep(hcopy);
++                }
+             }
+             if drawn {
+                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                 if !whole {
+                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
++                    if let Some(hcopy) = &plane_hudless {
++                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++                        list.ResourceBarrier(&[transition(hcopy, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                        list.CopyResource(hcopy, &back);
++                        list.ResourceBarrier(&[transition(hcopy, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
++                        copy.keep(hcopy);
++                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
++                    }
+                 }
+                 for plane in &over {
+                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                 }
++                if let Some((ui_tex, ui_fmt)) = &plane_ui {
++                    list.ResourceBarrier(&[transition(ui_tex, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++                    let ui_rtv = self.rtv(0, Some(ui_tex), None);
++                    list.ClearRenderTargetView(ui_rtv, &[0.0, 0.0, 0.0, 0.0], None);
++                    for plane in &over {
++                        crate::planes::record(self, list, ui_tex, [width, height], *ui_fmt, &plane.0.texture, plane.1, true);
++                    }
++                    list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST)]);
++                    copy.keep(ui_tex);
++                }
++            }
++            if let Some((src, dst)) = &single_blit {
++                list.ResourceBarrier(&[
++                    transition(src, crate::hudless::REST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
++                    transition(dst, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
++                ]);
++                crate::planes::record(self, list, dst, [width, height], format, src, format, false);
++                list.ResourceBarrier(&[
++                    transition(dst, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST),
++                    transition(src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, crate::hudless::REST),
++                ]);
++                copy.keep(src);
++                copy.keep(dst);
+             }
+             let capture = crate::capture::wanted(frame)
+                 .then(|| {
+@@ -17415,7 +17577,12 @@ impl Host {
+                 let _zone = larp_tracy::zone!("swap chain Present");
+                 let called = std::time::Instant::now();
+                 if streamline {
+-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
++                    crate::slfg::before_present(
++                        crate::reflex::presenting(),
++                        [width, height],
++                        plane_hudless.or(hudless),
++                        plane_ui.map(|(tex, _)| tex),
++                    );
+                 }
+                 presented(p.swap_chain.Present(0, present_flags()));
+                 if streamline {
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 38e1308..55e1fc3 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -1,10 +1,10 @@
+ //! The colour of a presented frame without the title's interface, for
+-//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
+-//! `hudless`): where the interface is drawn into the texture the title
+-//! presents by one triangle of the interface composite, the texture as it
+-//! is before that draw is copied into one of our textures in front of it,
+-//! and the present after the list's submission tags the frame with the
+-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
++//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess` and Streamline's
++//! `BUFFER_HUDLESS_COLOR`, FSR's `hudless`): where the interface is drawn into
++//! the texture the title presents by one triangle of the interface composite,
++//! the texture as it is before that draw is copied into one of our textures in
++//! front of it, and the present after the list's submission tags the frame with
++//! the copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
+ //!
+ //! A copy is recorded by [`before_target_draw`], called from
+ //! `crate::draw` before a draw into a single colour target with no
+@@ -14,15 +14,19 @@
+ //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
+ //! list that recorded one has it taken at its submission
+ //! ([`submitted`], from `crate::host`), and the present of its target
+-//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
+-//! for it since the target's last present.
++//! ([`presented`], from `crate::dlssfg` or `crate::host` for `crate::slfg`)
++//! takes the first copy submitted for it since the target's last present.
+ 
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Mutex, MutexGuard};
+ 
+ use windows::Win32::Graphics::Direct3D12::{
+-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+-    ID3D12Resource,
++    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
++    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
++};
++use windows::Win32::Graphics::Dxgi::Common::{
++    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+ };
+ use windows::core::Interface;
+ 
+@@ -30,6 +34,10 @@ use crate::host::HostList;
+ use crate::object::This;
+ use crate::pipeline::host::HostPipeline;
+ 
++/// The state of rest of our hudless copy textures: readable by NGX, FSR,
++/// MVFG and Streamline compute shaders without extra present-time barriers.
++pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++
+ /// The title's interface composite where the interface is no plane of the
+ /// present: one triangle that blends the interface target over the
+ /// frame's colour, the frame's last draw into the texture it presents.
+@@ -38,10 +46,10 @@ use crate::pipeline::host::HostPipeline;
+ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+ 
+ /// Whether draws are looked at for the colour without the interface:
+-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
+-/// detection ever misbehaves on a machine: frame generation then works
+-/// exactly as it did before this capture existed).
++/// frame generation is on (`crate::dlssfg` or `crate::slfg`), and the capture
++/// has not been switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the
++/// composite detection ever misbehaves on a machine: frame generation then
++/// works exactly as it did before this capture existed).
+ #[inline]
+ pub(crate) fn wanted() -> bool {
+     static OFF: AtomicBool = AtomicBool::new(false);
+@@ -55,7 +63,17 @@ pub(crate) fn wanted() -> bool {
+             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+         }
+     }
+-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
++    capture_wanted(
++        OFF.load(Ordering::Relaxed),
++        crate::dlssfg::generated_each(),
++        crate::slfg::live(),
++        crate::dlssfg::asked_count(),
++    )
++}
++
++#[inline]
++fn capture_wanted(off: bool, ngx_generated_each: u32, streamline_live: bool, asked_count: u32) -> bool {
++    !off && (ngx_generated_each != 0 || (streamline_live && asked_count != 0))
+ }
+ 
+ /// The host textures of the last presents (their addresses): the textures
+@@ -77,15 +95,227 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+ static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+ 
+-/// The textures the copies go to in turn (a present reads one while later
+-/// lists may already be recorded), with their size and format.
+-struct HudlessTextures {
++/// A ring of HUD-less or UI textures of one size, format and creation flags,
++/// tracking the present sequence at which each slot was last handed out so a
++/// slot is never overwritten while in-flight Streamline presents may still
++/// read it.
++struct HudlessRing {
+     size: [u32; 2],
+     format: i32,
+-    textures: [ID3D12Resource; 4],
++    flags: u32,
++    textures: Vec<ID3D12Resource>,
++    last_presented: Vec<u64>,
++}
++
++static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
++static HUD_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
++static PLANE_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
++static PLANE_NEXT: AtomicU64 = AtomicU64::new(0);
++static UI_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
++static UI_NEXT: AtomicU64 = AtomicU64::new(0);
++
++/// Number of in-flight presents that may still read a tagged texture:
++/// Streamline owns up to `slfg::buffers()` swap-chain back buffers in flight;
++/// NGX/FSR evaluate synchronously on our own list per present.
++#[inline]
++fn in_flight_window(streamline_live: bool, sl_buffers: u32) -> usize {
++    if streamline_live { (sl_buffers as usize).clamp(2, 8) } else { 1 }
++}
++
++/// Ring slot count for present-time allocations (`plane_copy`, `ui_target`):
++/// always at least `in_flight + 1` (minimum 4) so at least one slot has aged
++/// past every in-flight present.
++#[inline]
++fn ring_len(in_flight: usize) -> usize {
++    (in_flight + 1).max(4)
++}
++
++/// Ring slot count for draw-time allocations (`before_target_draw`), which run
++/// ahead of `Present`: one extra slot beyond [`ring_len`] so a title pipelining
++/// an extra command list ahead of the current present never hits `HUD_BUSY`.
++#[inline]
++fn async_ring_len(in_flight: usize) -> usize {
++    (in_flight + 2).max(4)
++}
++
++/// Picks the first ring slot starting at `start` that is neither externally
++/// busy (pending/submitted copy) nor presented within the last `in_flight`
++/// presents.
++fn pick_ring_slot(
++    last_presented: &[u64],
++    start: usize,
++    present_seq: u64,
++    in_flight: usize,
++    is_busy: impl Fn(usize) -> bool,
++) -> Option<usize> {
++    let len = last_presented.len();
++    if len == 0 {
++        return None;
++    }
++    let guard = in_flight as u64;
++    for i in 0..len {
++        let pick = (start + i) % len;
++        if is_busy(pick) {
++            continue;
++        }
++        let last = last_presented[pick];
++        if last != 0 && present_seq.saturating_sub(last) < guard {
++            continue;
++        }
++        return Some(pick);
++    }
++    None
++}
++
++/// The three process-lifetime rings of frame generation's textures, in the
++/// order of [`RING_REFUSED`] and [`RING_SAID`].
++const RING_HUD: usize = 0;
++const RING_PLANE: usize = 1;
++const RING_UI: usize = 2;
++const RING_NAMES: [&str; 3] = ["HUD-less draw-time", "HUD-less plane", "UI"];
++
++/// Ring creations refused because the card's memory budget has no room for
++/// them ([`ring_fits`]), per ring ([`RING_NAMES`]).
++static RING_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// Whether a ring's refusal has been said (once per ring).
++static RING_SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
++
++/// Whether a ring of `bytes` may be made: with the card's use (`used`) it
++/// stays at or under the layer's target (`crate::cardmem::Figures::target`).
++/// With no figures (`None`), it may.
++fn ring_fits(figures: Option<(u64, u64)>, bytes: u64) -> bool {
++    match figures {
++        None => true,
++        // A sum past `u64::MAX` is past any target: no room.
++        Some((used, target)) => used.checked_add(bytes).is_some_and(|sum| sum <= target),
++    }
++}
++
++fn ensure_ring<'a>(
++    slot: &'a mut Option<HudlessRing>,
++    kind: usize,
++    size: [u32; 2],
++    format: DXGI_FORMAT,
++    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
++    count: usize,
++) -> Option<&'a mut HudlessRing> {
++    let needs_new = slot
++        .as_ref()
++        .is_none_or(|t| t.size != size || t.format != format.0 || t.flags != flags.0 as u32 || t.textures.len() < count);
++    if needs_new {
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(size[0]),
++            Height: size[1],
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: format,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: flags,
++            ..Default::default()
++        };
++        // Whether the card's memory budget has room for the ring: only when a
++        // ring must be made, so there is no per-frame cost once one exists
++        // (while one is refused, a size query and the frame's held figures
++        // per attempt). With no host to ask, 0 bytes, and the ring is made as
++        // before. The use counts the rings made earlier in the frame; it
++        // also still counts a ring being replaced (a resize), so a tight
++        // card refuses the new one until the old one's memory is given back
++        // a few presents later, and then makes it.
++        let bytes = crate::host::host()
++            .map_or(0, |host| {
++                // SAFETY: a plain query on a live device.
++                unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
++            })
++            .saturating_mul(count as u64);
++        let figures = crate::cardmem::ring_figures();
++        if !ring_fits(figures, bytes) {
++            // The old ring no longer matches; in-flight users hold their own
++            // `ID3D12Resource` clones, so dropping it is safe.
++            *slot = None;
++            RING_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
++            if !RING_SAID[kind].swap(true, Ordering::Relaxed) {
++                let (used, target) = figures.unwrap_or((0, 0));
++                tracing::warn!(
++                    ring = RING_NAMES[kind],
++                    slots = count,
++                    needed_mb = bytes >> 20,
++                    used_mb = used >> 20,
++                    target_mb = target >> 20,
++                    "frame generation: no room within the card's memory budget for this ring; \
++                     frame generation runs without it until there is (said once)"
++                );
++            }
++            return None;
++        }
++        let textures = (0..count)
++            .map(|_| crate::dlssfg::texture(&desc, REST))
++            .collect::<Option<Vec<_>>>()?;
++        crate::cardmem::ring_made(bytes);
++        let replaced = slot.as_ref().map_or(0, |t| t.textures.len());
++        *slot = Some(HudlessRing {
++            size,
++            format: format.0,
++            flags: flags.0 as u32,
++            last_presented: vec![0; textures.len()],
++            textures,
++        });
++        tracing::info!(
++            ring = RING_NAMES[kind],
++            slots = count,
++            width = size[0],
++            height = size[1],
++            format = format.0,
++            mb = bytes >> 20,
++            replaced,
++            "frame generation: ring made"
++        );
++    }
++    slot.as_mut()
+ }
+ 
+-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
++/// Format of Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target for a swap chain
++/// of `swap_format`: Streamline requires full alpha precision (never 2-bit
++/// `R10G10B10A2_UNORM`) and does not support FP16 in DLSS-G, so HDR10 uses
++/// `R8G8B8A8_UNORM`.
++pub(crate) fn ui_format(swap_format: DXGI_FORMAT) -> DXGI_FORMAT {
++    if swap_format == DXGI_FORMAT_R10G10B10A2_UNORM {
++        DXGI_FORMAT_R8G8B8A8_UNORM
++    } else {
++        swap_format
++    }
++}
++
++/// One of a ring of `size` and `format` textures in [`REST`] state (created
++/// with `ALLOW_RENDER_TARGET` so it can receive either a direct `CopyResource`
++/// or a scaled `planes::record` blit) for Streamline's `BUFFER_HUDLESS_COLOR`.
++pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
++    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
++    let count = ring_len(in_flight);
++    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
++    let mut slot = lock(&PLANE_TEXTURES);
++    let ring = ensure_ring(&mut slot, RING_PLANE, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
++    let start = PLANE_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
++    let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
++    ring.last_presented[pick] = seq;
++    Some(ring.textures[pick].clone())
++}
++
++/// One of a render-target ring of `size` and [`ui_format`] in [`REST`] state,
++/// for rendering the premultiplied `over` interface planes into
++/// `BUFFER_UI_COLOR_AND_ALPHA` at the swap chain's exact resolution.
++pub(crate) fn ui_target(size: [u32; 2], swap_format: DXGI_FORMAT) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
++    let format = ui_format(swap_format);
++    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
++    let count = ring_len(in_flight);
++    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
++    let mut slot = lock(&UI_TEXTURES);
++    let ring = ensure_ring(&mut slot, RING_UI, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
++    let start = UI_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
++    let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
++    ring.last_presented[pick] = seq;
++    Some((ring.textures[pick].clone(), format))
++}
+ 
+ // Since the last line about it (every ten seconds): copies recorded,
+ // presents tagged with one, presents with frame generation on that had
+@@ -171,13 +401,17 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     let Some(copy) = hudless_texture(texture, id) else { return };
+     crate::cardzones::own(list, CARD_COPY);
+     // To a layout that holds the copy's read, the copy, back to the layout
+-    // the draw's own preparation finds it in.
++    // the draw's own preparation finds it in; our copy texture rests in `REST`.
+     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+     // SAFETY: an open list; the source is in a copy-source layout in it,
+-    // ours is a copy's destination; same size, one level, formats of one
+-    // family.
+-    unsafe { list.list.CopyResource(&copy, texture) };
++    // ours is transitioned from its state of rest to a copy's destination
++    // and back; same size, one level, formats of one family.
++    unsafe {
++        list.list.ResourceBarrier(&[crate::host::transition(&copy, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
++        list.list.CopyResource(&copy, texture);
++        list.list.ResourceBarrier(&[crate::host::transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
++    }
+     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+     list.keep(&copy);
+     // The host copy outlives the title's release of its resource until the
+@@ -205,11 +439,12 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     }
+ }
+ 
+-/// One of the four textures the colour without the interface is copied to
+-/// (the first of them, from `id` on, that no pending or submitted copy
+-/// still names), made like `target` in the swap chain's format; `None` if
+-/// `target` is no plain 2D texture of a format that is shown, or all four
+-/// are in use.
++/// One of the ring of textures (`async_ring_len(in_flight)` slots, at least 4)
++/// the colour without the interface is copied to (the first of them, from `id`
++/// on, that no pending or submitted copy still names and that has aged past
++/// in-flight Streamline presents), made like `target` in the swap chain's
++/// format; `None` if `target` is no plain 2D texture of a format that is shown,
++/// or every slot is in use.
+ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+     // SAFETY: a live texture.
+     let desc = unsafe { target.GetDesc() };
+@@ -232,31 +467,21 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+         return None;
+     };
+     let size = [desc.Width as u32, desc.Height];
++    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
++    let count = async_ring_len(in_flight);
++    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
+     let mut slot = lock(&HUD_TEXTURES);
+-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+-        let mut ours = desc;
+-        ours.Format = format;
+-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+-        ours.Alignment = 0;
+-        let textures = (0..4)
+-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+-            .collect::<Option<Vec<_>>>()?;
+-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+-    }
+-    let textures = &slot.as_ref()?.textures;
+-    // A texture a copy still to be presented names is not written over.
++    let ring = ensure_ring(&mut slot, RING_HUD, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
++    // A texture a copy still to be presented names, or one tagged in an
++    // in-flight Streamline present, is not written over.
+     let pending = lock(&HUD_PENDING);
+     let submitted = lock(&HUD_SUBMITTED);
+-    let busy = |t: &ID3D12Resource| {
+-        let at = t.as_raw() as usize;
++    let is_busy = |idx: usize| {
++        let at = ring.textures[idx].as_raw() as usize;
+         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+     };
+-    for i in 0..4 {
+-        let pick = (id as usize + i) % 4;
+-        if !busy(&textures[pick]) {
+-            return Some(textures[pick].clone());
+-        }
++    if let Some(pick) = pick_ring_slot(&ring.last_presented, id as usize, seq, in_flight, is_busy) {
++        return Some(ring.textures[pick].clone());
+     }
+     drop((pending, submitted));
+     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+@@ -289,13 +514,27 @@ pub(crate) fn submitted(id: u64) {
+ /// present, frame generation or not: a copy is never left for a later
+ /// frame's present to take.
+ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
++    let seq = PRESENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+     let shown_addr = shown.as_raw() as usize;
+     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+     }
++    // Lock `HUD_TEXTURES` before `HUD_SUBMITTED` (same order as `hudless_texture`)
++    // so removing the copy from `HUD_SUBMITTED` and stamping `last_presented`
++    // happen atomically without a reuse race window.
++    let mut slot = lock(&HUD_TEXTURES);
+     let mut submitted = lock(&HUD_SUBMITTED);
+     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+     submitted.retain(|c| c.target != shown_addr);
++    if let Some(copied) = &first {
++        let at = copied.texture.as_raw() as usize;
++        if let Some(ring) = slot.as_mut()
++            && let Some(idx) = ring.textures.iter().position(|t| t.as_raw() as usize == at)
++        {
++            ring.last_presented[idx] = seq;
++        }
++    }
++    drop((submitted, slot));
+     if first.is_some() {
+         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
+     } else if wanted() {
+@@ -317,8 +556,128 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+             again = take(HUD_AGAIN),
+             others = take(HUD_OTHERS),
+             busy = take(HUD_BUSY),
++            ring_refused_hud = RING_REFUSED[RING_HUD].swap(0, Ordering::Relaxed),
++            ring_refused_plane = RING_REFUSED[RING_PLANE].swap(0, Ordering::Relaxed),
++            ring_refused_ui = RING_REFUSED[RING_UI].swap(0, Ordering::Relaxed),
+             "frame generation: hudless copies, last ten seconds"
+         );
+     }
+     first.map(|c| c.texture)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn capture_wanted_tracks_ngx_streamline_and_escape_hatch() {
++        assert!(!capture_wanted(false, 0, false, 0));
++        assert!(!capture_wanted(false, 0, false, 1));
++        assert!(!capture_wanted(false, 0, true, 0));
++        assert!(capture_wanted(false, 1, false, 0));
++        assert!(capture_wanted(false, 0, true, 1));
++        assert!(capture_wanted(false, 0, true, 3));
++        assert!(!capture_wanted(true, 1, false, 1));
++        assert!(!capture_wanted(true, 0, true, 1));
++    }
++
++    #[test]
++    fn ui_format_avoids_two_bit_alpha_for_streamline() {
++        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
++        assert_eq!(ui_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
++        assert_eq!(ui_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_B8G8R8A8_UNORM);
++        assert_eq!(ui_format(DXGI_FORMAT_R10G10B10A2_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
++    }
++
++    #[test]
++    fn ring_never_reuses_a_slot_within_streamline_in_flight_window() {
++        for buffers in [4u32, 8u32] {
++            let in_flight = in_flight_window(true, buffers);
++            let len = ring_len(in_flight);
++            assert_eq!(len, buffers as usize + 1);
++            let mut last_presented = vec![0u64; len];
++            // Simulate 16 consecutive presents where frame N+1 records while
++            // PRESENT_SEQ is still N (before present N+1 stamps its slot).
++            for seq in 1..=16u64 {
++                let record_seq = seq - 1;
++                let pick = pick_ring_slot(&last_presented, seq as usize, record_seq, in_flight, |_| false)
++                    .expect("a free slot past the in-flight window");
++                let prev = last_presented[pick];
++                if prev != 0 {
++                    assert!(
++                        record_seq - prev >= in_flight as u64,
++                        "buffers={buffers}: slot {pick} reused at seq={record_seq} after prev={prev}"
++                    );
++                }
++                last_presented[pick] = seq;
++            }
++        }
++    }
++
++    #[test]
++    fn ring_skips_busy_slots_and_resets_cleanly_on_replacement() {
++        let mut last_presented = vec![0u64; 5];
++        last_presented[0] = 10;
++        last_presented[1] = 11;
++        // Slot 2 is externally busy (pending/submitted); slot 3 is free.
++        assert_eq!(pick_ring_slot(&last_presented, 0, 12, 4, |idx| idx == 2), Some(3));
++        // Ring replacement starts with zeroed `last_presented`: slot 0 is immediately usable.
++        let replaced = vec![0u64; 5];
++        assert_eq!(pick_ring_slot(&replaced, 0, 12, 4, |_| false), Some(0));
++    }
++
++    #[test]
++    fn async_ring_handles_cpu_pipelined_recording_ahead_of_present() {
++        for buffers in [4u32, 8u32] {
++            let in_flight = in_flight_window(true, buffers);
++            let len = async_ring_len(in_flight);
++            assert_eq!(len, buffers as usize + 2);
++            let mut last_presented = vec![0u64; len];
++            // Fill `in_flight` most recent presents (seq 1..=in_flight).
++            for s in 1..=in_flight {
++                last_presented[s - 1] = s as u64;
++            }
++            // Frame N+1 is recorded into slot `in_flight` (still pending/submitted),
++            // and frame N+2 records before frame N+1 presents (`PRESENT_SEQ` still `in_flight`).
++            let pending_slot = in_flight;
++            let pick = pick_ring_slot(
++                &last_presented,
++                pending_slot + 1,
++                in_flight as u64,
++                in_flight,
++                |idx| idx == pending_slot,
++            );
++            assert_eq!(pick, Some(in_flight + 1));
++        }
++    }
++
++    #[test]
++    fn ring_fits_without_figures() {
++        assert!(ring_fits(None, u64::MAX));
++    }
++
++    #[test]
++    fn ring_fits_up_to_target() {
++        let used: u64 = 6 << 30;
++        let target: u64 = 7 << 30;
++        let bytes: u64 = target - used;
++        assert!(ring_fits(Some((used, target)), bytes));
++        assert!(!ring_fits(Some((used, target)), bytes + 1));
++    }
++
++    #[test]
++    fn ring_fits_saturates() {
++        // A use that overflows with the ring is past any target: no room, no panic.
++        assert!(!ring_fits(Some((u64::MAX - 1, u64::MAX)), 10));
++    }
++
++    #[test]
++    fn ring_fits_eight_gb_card_example() {
++        // An 8 GiB budget less its sixteenth: the layer's target.
++        let target: u64 = (8 << 30) - (512 << 20);
++        // Five 3440x1440 RGBA8 textures, about 94.5 MiB.
++        let ring: u64 = 5 * 3440 * 1440 * 4;
++        assert!(ring_fits(Some((7 << 30, target)), ring));
++        assert!(!ring_fits(Some(((7 << 30) + (460 << 20), target)), ring));
++    }
++}
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index a3ce7bd..425261d 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -13,8 +13,10 @@
+ //!   proxy, so the swap chain is Streamline's and DLSS-G generates and paces
+ //!   the frames itself at each of our presents. Every present is tagged with
+ //!   the copies of the frame's depth and motion vectors that
+-//!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
+-//!   constants made from the same camera. Reflex's sleep and PCL markers
++//!   [`crate::dlssfg`] takes at the title's upscaler dispatch, the HUD-less
++//!   colour that [`crate::hudless`] captures in front of the title's interface
++//!   composite (unless disabled with `LARP_FG_HUDLESS=0`), and constants made
++//!   from the same camera. Reflex's sleep and PCL markers
+ //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
+ //! - `ngx` (the default, on Windows and under Wine alike): larp's own path, NGX's frame generation
+ //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
+@@ -60,7 +62,7 @@ const ENGINE_VERSION: &CStr = c"larp 0.1";
+ /// Frame generation wants viewport 0.
+ const VIEWPORT_FG: u32 = 0;
+ /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
+-/// the input copies of `crate::dlssfg`.
++/// the input copies of `crate::dlssfg` and `crate::hudless`.
+ const INPUT_STATE: u32 = 0x40;
+ 
+ macro_rules! once {
+@@ -813,6 +815,56 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
+ 
+ // Frame generation at the present.
+ 
++/// At most four Streamline tags for one `slSetTagForFrame`, on the stack (no heap allocation per present).
++struct TagList {
++    tags: [abi::ResourceTag; 4],
++    len: usize,
++}
++
++impl TagList {
++    /// Four empty tags, ready to be pushed into.
++    fn new() -> Self {
++        let empty = abi::ResourceTag::new(std::ptr::null_mut(), 0, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0]));
++        TagList { tags: [empty; 4], len: 0 }
++    }
++
++    /// Adds `tag`, unless the list already holds the four one call takes (then ignored in release builds).
++    fn push(&mut self, tag: abi::ResourceTag) {
++        debug_assert!(self.len < 4);
++        if self.len < 4 {
++            self.tags[self.len] = tag;
++            self.len += 1;
++        }
++    }
++
++    /// The tags pushed so far, in order.
++    fn as_slice(&self) -> &[abi::ResourceTag] {
++        &self.tags[..self.len]
++    }
++}
++
++/// The null tags that clear the previous frame's tags: depth and motion vectors always, HUD-less and UI once they were ever tagged.
++fn null_tags(size: [u32; 2], hudless_seen: bool, ui_seen: bool) -> TagList {
++    let mut tags = TagList::new();
++    for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS] {
++        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++    }
++    if hudless_seen {
++        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++    }
++    if ui_seen {
++        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++    }
++    tags
++}
++
++/// What a tagged present must keep alive until Streamline is done with it: the input copies and the HUD-less / UI textures tagged with them.
++struct Kept {
++    _inputs: Box<dyn std::any::Any + Send>,
++    _hudless: Option<ID3D12Resource>,
++    _ui: Option<ID3D12Resource>,
++}
++
+ #[derive(Default)]
+ struct State {
+     /// Frame generation on, and the frames generated to each it was asked.
+@@ -824,8 +876,26 @@ struct State {
+     most: u32,
+     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
+     stepped_down: bool,
+-    /// The input copies tagged last: kept until a later present.
+-    kept: Vec<Box<dyn std::any::Any + Send>>,
++    /// Native DXGI format last passed as `DlssgOptions::hud_less_buffer_format`
++    /// (0 while no HUD-less buffer has been seen).
++    hudless_format: u32,
++    /// Native DXGI format last passed as `DlssgOptions::ui_buffer_format`
++    /// (0 while no separate UI colour+alpha buffer has been seen).
++    ui_format: u32,
++    /// True if `enable_user_interface_recomposition` is currently enabled in
++    /// `slDLSSGSetOptions` (tracks per-frame presence of both HUD-less and UI
++    /// buffers on tagged frames so single-plane transitions turn it off).
++    recomp: bool,
++    /// True if `slDLSSGSetOptions` rejected `enable_user_interface_recomposition`.
++    ui_recomp_rejected: bool,
++    /// True once a `BUFFER_HUDLESS_COLOR` tag has been handed to Streamline, so
++    /// frames without one explicitly clear it with a null tag.
++    hudless_seen: bool,
++    /// True once a `BUFFER_UI_COLOR_AND_ALPHA` tag has been handed to Streamline.
++    ui_seen: bool,
++    /// What tagged presents keep alive until Streamline is done with them: the
++    /// input copies and the HUD-less / UI textures tagged with them, oldest first.
++    kept: std::collections::VecDeque<Kept>,
+     /// Render, motion-vector and output sizes of the last usable present.
+     previous_sizes: Option<[[u32; 2]; 3]>,
+ }
+@@ -834,15 +904,23 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
+ static FG_PER: AtomicU32 = AtomicU32::new(1);
+ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
+ static TAGGED: AtomicU64 = AtomicU64::new(0);
++static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
++static UI_TAGGED: AtomicU64 = AtomicU64::new(0);
+ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+ static SHOWN: AtomicU64 = AtomicU64::new(0);
+ static PRESENTS: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Before the present of frame `frame` (its Reflex number) of a picture of
+-/// `size` (the back buffer's): the frame's constants and tags, and frame
+-/// generation switched as the layer's setting asks. Call only on a swap
+-/// chain that is Streamline's ([`live`]).
+-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
++/// `size` (the back buffer's): the frame's constants and tags (including
++/// `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA` when present and
++/// matching `size`), and frame generation switched as the layer's setting asks.
++/// Call only on a swap chain that is Streamline's ([`live`]).
++pub(crate) fn before_present(
++    frame: u64,
++    size: [u32; 2],
++    hudless: Option<ID3D12Resource>,
++    ui: Option<ID3D12Resource>,
++) {
+     if !live() {
+         return;
+     }
+@@ -853,17 +931,24 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     let state = state.get_or_insert_with(State::default);
+     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+     let previous_sizes = state.previous_sizes.take();
++    let match_size = |tex: ID3D12Resource| {
++        // SAFETY: a live texture from `crate::hudless`.
++        let desc = unsafe { tex.GetDesc() };
++        ([desc.Width as u32, desc.Height] == size).then_some((tex, desc.Format.0 as u32))
++    };
++    let hudless = hudless.filter(|_| wanted != 0).and_then(match_size);
++    let ui = ui.filter(|_| wanted != 0 && hudless.is_some()).and_then(match_size);
+     if frame == 0 {
+         // Reflex is not active: no frame number, no markers, no generation.
+         if wanted != 0 {
+             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+         }
+-        switch(functions, state, false, wanted, size);
++        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format, state.recomp);
+         return;
+     }
+     let Some(token) = frame_token(sl, index(frame)) else {
+         once!(warn, frame, "Streamline: no frame token");
+-        switch(functions, state, false, wanted, size);
++        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format, state.recomp);
+         return;
+     };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+@@ -878,17 +963,58 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+         }
+         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+-        let tags = [
+-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+-        ];
++        let mut hudless_res = hudless.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
++        let mut ui_res = ui.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
++        let mut tags = TagList::new();
++        tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
++        tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
++        if let Some(res) = hudless_res.as_mut() {
++            tags.push(abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++        } else if state.hudless_seen {
++            tags.push(abi::ResourceTag::new(
++                std::ptr::null_mut(),
++                abi::BUFFER_HUDLESS_COLOR,
++                abi::VALID_UNTIL_PRESENT,
++                abi::Extent::sized(size),
++            ));
++        }
++        if let Some(res) = ui_res.as_mut() {
++            tags.push(abi::ResourceTag::new(res, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++        } else if state.ui_seen {
++            tags.push(abi::ResourceTag::new(
++                std::ptr::null_mut(),
++                abi::BUFFER_UI_COLOR_AND_ALPHA,
++                abi::VALID_UNTIL_PRESENT,
++                abi::Extent::sized(size),
++            ));
++        }
+         // SAFETY: tags of live textures of ours in their state of rest;
+         // the lists that wrote them were submitted before this present.
+-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
++        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_slice().as_ptr(), tags.as_slice().len() as u32, std::ptr::null_mut()) };
+         if code != 0 {
+             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+             return false;
+         }
++        if let Some((_, format)) = &hudless {
++            state.hudless_seen = true;
++            HUDLESS_TAGGED.fetch_add(1, Relaxed);
++            once!(
++                info,
++                size = ?size,
++                format = *format,
++                "Streamline: the first frame with HUD-less colour tagged (BUFFER_HUDLESS_COLOR)"
++            );
++        }
++        if let Some((_, format)) = &ui {
++            state.ui_seen = true;
++            UI_TAGGED.fetch_add(1, Relaxed);
++            once!(
++                info,
++                size = ?size,
++                format = *format,
++                "Streamline: the first frame with UI colour and alpha tagged (BUFFER_UI_COLOR_AND_ALPHA)"
++            );
++        }
+         once!(
+             info,
+             render = ?f.render,
+@@ -907,34 +1033,113 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     });
+     if !tagged && state.on {
+         // A menu, load or rejected input invalidates the previous tags.
+-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
++        let tags = null_tags(size, state.hudless_seen, state.ui_seen);
+         // SAFETY: null tags.
+-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
++        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_slice().as_ptr(), tags.as_slice().len() as u32, std::ptr::null_mut()) };
+     }
+     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
++    let hudless_format = hudless.as_ref().map(|(_, format)| *format).unwrap_or(state.hudless_format);
++    let ui_format = ui.as_ref().map(|(_, format)| *format).unwrap_or(state.ui_format);
++    let want_recomp = if tagged { hudless.is_some() && ui.is_some() } else { state.recomp };
++    let hudless_tex = hudless.map(|(tex, _)| tex);
++    let ui_tex = ui.map(|(tex, _)| tex);
+     if let Some(f) = inputs {
+-        state.kept.push(f.keep);
+-        if state.kept.len() > 4 {
+-            state.kept.remove(0);
++        state.kept.push_back(Kept { _inputs: f.keep, _hudless: hudless_tex, _ui: ui_tex });
++        let keep_limit = (buffers() as usize).max(4) + 1;
++        while state.kept.len() > keep_limit {
++            state.kept.pop_front();
+         }
+     }
+-    switch(functions, state, tagged, wanted, size);
++    switch(functions, state, tagged, wanted, size, hudless_format, ui_format, want_recomp);
+     if tagged && state.on {
+         state.previous_sizes = sizes;
+     }
+ }
+ 
+-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct OptionsKey {
++    on: bool,
++    generated: u32,
++    hudless_format: u32,
++    ui_format: u32,
++    recomp: bool,
++}
++
++/// Decides whether `slDLSSGSetOptions` must be called and which
++/// `hud_less_buffer_format`, `ui_buffer_format` and `enable_user_interface_recomposition`
++/// to advertise: keeps the last seen formats across untagged frames (menus, loads)
++/// so options do not flap, while updating `recomp` whenever tagged frames gain or
++/// lose the separate UI buffer (e.g. multi-plane <-> single-plane transitions).
++fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32, bool) {
++    let desired_hudless =
++        if requested.on && requested.hudless_format != 0 { requested.hudless_format } else { current.hudless_format };
++    let desired_ui = if requested.on && requested.ui_format != 0 { requested.ui_format } else { current.ui_format };
++    let desired_recomp = if requested.on {
++        requested.recomp && desired_hudless != 0 && desired_ui != 0
++    } else {
++        current.recomp
++    };
++    let changed = requested.on != current.on
++        || requested.generated != current.generated
++        || (requested.on
++            && (desired_hudless != current.hudless_format
++                || desired_ui != current.ui_format
++                || desired_recomp != current.recomp));
++    (changed, desired_hudless, desired_ui, desired_recomp)
++}
++
++/// Calls `try_set(on, generated, recomp)`. If `on && recomp` fails, retries
++/// once with `recomp = false` and records `ui_recomp_rejected = true` only when
++/// disabling recomposition actually makes the call succeed — avoiding false
++/// rejection when a higher `generated` count is what `slDLSSGSetOptions` rejected.
++fn try_set_with_recomp_fallback(
++    on: bool,
++    generated: u32,
++    recomp: bool,
++    ui_recomp_rejected: &mut bool,
++    mut try_set: impl FnMut(bool, u32, bool) -> i32,
++) -> (i32, bool) {
++    let ok = |code: i32| code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
++    let code = try_set(on, generated, recomp);
++    if on && recomp && !ok(code) {
++        let retry = try_set(on, generated, false);
++        if ok(retry) {
++            tracing::warn!(
++                code,
++                result = abi::result_name(code),
++                "Streamline: slDLSSGSetOptions rejected UI recomposition; continuing with UI alpha tagging alone"
++            );
++            *ui_recomp_rejected = true;
++            return (retry, false);
++        }
++    }
++    (code, recomp)
++}
++
++fn switch(
++    functions: &Functions,
++    state: &mut State,
++    on: bool,
++    wanted: u32,
++    size: [u32; 2],
++    hudless_format: u32,
++    ui_format: u32,
++    want_recomp: bool,
++) {
+     let Some(set_options) = functions.dlssg_set_options else { return };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+     let on = on && wanted != 0;
++    let requested_recomp = on && want_recomp && !state.ui_recomp_rejected;
+     if on && state.native_most == 0 {
+         crate::mfg::try_unlock_loaded_providers();
+         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+         options.num_back_buffers = buffers();
+         options.color_width = size[0];
+         options.color_height = size[1];
++        options.hud_less_buffer_format = hudless_format;
++        options.ui_buffer_format = ui_format;
++        options.enable_user_interface_recomposition =
++            abi::boolean(requested_recomp && hudless_format != 0 && ui_format != 0);
+         let mut s = abi::DlssgState::default();
+         // SAFETY: a structure to fill, options informing the estimate.
+         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+@@ -950,32 +1155,58 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         }
+     }
+     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+-    if on == state.on && generated == state.generated {
++    let (changed, desired_hudless, desired_ui, desired_recomp) = options_need_update(
++        OptionsKey {
++            on: state.on,
++            generated: state.generated,
++            hudless_format: state.hudless_format,
++            ui_format: state.ui_format,
++            recomp: state.recomp,
++        },
++        OptionsKey { on, generated, hudless_format, ui_format, recomp: requested_recomp },
++    );
++    if !changed {
+         return;
+     }
+     if on {
+         crate::mfg::try_unlock_loaded_providers();
+     }
+-    let try_set = |enable: bool, gen_count: u32| -> i32 {
++    let try_set = |enable: bool, gen_count: u32, recomp: bool| -> i32 {
+         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+         options.num_frames_to_generate = gen_count.max(1);
+         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+         options.num_back_buffers = buffers();
+         options.color_width = size[0];
+         options.color_height = size[1];
++        options.hud_less_buffer_format = desired_hudless;
++        options.ui_buffer_format = desired_ui;
++        options.enable_user_interface_recomposition = abi::boolean(recomp);
+         options.on_error_callback = Some(present_error);
+         // SAFETY: filled options for viewport 0, on the presenting thread.
+         unsafe { set_options(&viewport, &options) }
+     };
+     let was_on = state.on;
+-    let code = try_set(on, generated);
+-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
++    let try_recomp = on && desired_recomp;
++    let (code, recomp) = try_set_with_recomp_fallback(on, generated, try_recomp, &mut state.ui_recomp_rejected, try_set);
++    tracing::info!(
++        on,
++        times = if on { generated + 1 } else { 1 },
++        hudless_format = desired_hudless,
++        ui_format = desired_ui,
++        ui_recomposition = recomp,
++        code,
++        result = abi::result_name(code),
++        "Streamline: DLSS Frame Generation switched"
++    );
+     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+         if on && !was_on {
+             crate::mfg::try_unlock_loaded_providers();
+         }
+         state.on = on;
+         state.generated = generated;
++        state.hudless_format = desired_hudless;
++        state.ui_format = desired_ui;
++        state.recomp = if on { recomp } else { desired_recomp };
+         if on && !crate::mfg::gate_patched() {
+             crate::mfg::try_unlock_loaded_providers();
+             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+@@ -1000,10 +1231,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+             fallbacks.push(1);
+         }
+         for fallback in fallbacks {
+-            let code = try_set(true, fallback);
++            let fallback_recomp = desired_recomp && !state.ui_recomp_rejected;
++            let (code, recomp) =
++                try_set_with_recomp_fallback(true, fallback, fallback_recomp, &mut state.ui_recomp_rejected, try_set);
+             tracing::warn!(
+                 requested_times = generated + 1,
+                 fallback_times = fallback + 1,
++                ui_recomposition = recomp,
+                 code,
+                 result = abi::result_name(code),
+                 "Streamline: slDLSSGSetOptions stepped down generated frames"
+@@ -1011,6 +1245,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+                 state.on = true;
+                 state.generated = fallback;
++                state.hudless_format = desired_hudless;
++                state.ui_format = desired_ui;
++                state.recomp = recomp;
+                 state.most = state.most.min(fallback);
+                 state.stepped_down = true;
+                 return;
+@@ -1069,6 +1306,9 @@ pub(crate) fn resizing() {
+         s.on = false;
+         s.generated = 0;
+         s.previous_sizes = None;
++        s.hudless_format = 0;
++        s.ui_format = 0;
++        s.recomp = false;
+         FG_PER.store(1, Relaxed);
+     }
+ }
+@@ -1114,9 +1354,11 @@ pub(crate) fn line(frames: f64) {
+         return;
+     }
+     tracing::debug!(
+-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
++        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged ({} hudless, {} ui), {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+         presents as f64 / frames.max(1.0),
+         TAGGED.swap(0, Relaxed),
++        HUDLESS_TAGGED.swap(0, Relaxed),
++        UI_TAGGED.swap(0, Relaxed),
+         UNTAGGED.swap(0, Relaxed),
+         SHOWN.swap(0, Relaxed),
+         FG_STATUS.load(Relaxed),
+@@ -1157,4 +1399,130 @@ mod tests {
+         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
+         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+     }
++
++    #[test]
++    fn hudless_rest_state_matches_streamline_input_state() {
++        assert_eq!(crate::hudless::REST.0 as u32, INPUT_STATE);
++    }
++
++    #[test]
++    fn options_update_on_first_hudless_and_ui_formats_without_flapping_on_missing_frames() {
++        let k = |on, generated, hudless_format, ui_format, recomp| OptionsKey {
++            on,
++            generated,
++            hudless_format,
++            ui_format,
++            recomp,
++        };
++        // Frame 1: turn on before a HUD-less or UI copy exists.
++        assert_eq!(options_need_update(k(false, 0, 0, 0, false), k(true, 1, 0, 0, false)), (true, 0, 0, false));
++        // Frame 2: MultiPlane HUD-less + UI copies arrive (DXGI_FORMAT_R8G8B8A8_UNORM = 28).
++        assert_eq!(options_need_update(k(true, 1, 0, 0, false), k(true, 1, 28, 28, true)), (true, 28, 28, true));
++        // Steady state with same formats & recomp: no redundant slDLSSGSetOptions call.
++        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(true, 1, 28, 28, true)), (false, 28, 28, true));
++        // SDR -> HDR10 format change (R10G10B10A2 = 24 hudless, R8G8B8A8 = 28 ui): updates.
++        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(true, 1, 24, 28, true)), (true, 24, 28, true));
++        // Turning off (menu/load) preserves last formats & recomp without flapping while off.
++        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(false, 0, 28, 28, true)), (true, 28, 28, true));
++        assert_eq!(options_need_update(k(false, 0, 28, 28, true), k(false, 0, 0, 0, false)), (false, 28, 28, true));
++    }
++
++    #[test]
++    fn multi_plane_to_single_plane_transition_disables_ui_recomposition_and_restores_on_return() {
++        let k = |on, generated, hudless_format, ui_format, recomp| OptionsKey {
++            on,
++            generated,
++            hudless_format,
++            ui_format,
++            recomp,
++        };
++        // Active MultiPlane state: HUD-less=28, UI=28, recomp=true.
++        let multi = k(true, 1, 28, 28, true);
++        // Transition to single-plane (cutscene / HUD hidden): tagged frame has HUD-less only (recomp=false).
++        // Options must update to disable UI recomposition even though sticky ui_format stays 28.
++        assert_eq!(options_need_update(multi, k(true, 1, 28, 28, false)), (true, 28, 28, false));
++        // Subsequent single-plane frames do not flap.
++        let single = k(true, 1, 28, 28, false);
++        assert_eq!(options_need_update(single, k(true, 1, 28, 28, false)), (false, 28, 28, false));
++        // Returning to MultiPlane (both HUD-less and UI tagged) re-enables UI recomposition.
++        assert_eq!(options_need_update(single, k(true, 1, 28, 28, true)), (true, 28, 28, true));
++        // If UI recomposition was rejected, staying at recomp=false on MultiPlane does not flap.
++        assert_eq!(options_need_update(single, k(true, 1, 28, 28, false)), (false, 28, 28, false));
++    }
++
++    #[test]
++    fn recomp_fallback_only_marks_rejected_when_disabling_recomp_fixes_the_error() {
++        // Case 1: card rejects generated=3 regardless of recomp; recomp must NOT be marked rejected
++        // so the subsequent step-down to generated=1 keeps UI recomposition enabled.
++        let mut rejected = false;
++        let (code, recomp) = try_set_with_recomp_fallback(true, 3, true, &mut rejected, |_, count, _| {
++            if count > 1 { 1 } else { abi::RESULT_OK }
++        });
++        assert_ne!(code, abi::RESULT_OK);
++        assert!(recomp);
++        assert!(!rejected);
++
++        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, count, _| {
++            if count > 1 { 1 } else { abi::RESULT_OK }
++        });
++        assert_eq!(code, abi::RESULT_OK);
++        assert!(recomp);
++        assert!(!rejected);
++
++        // Case 2: card genuinely rejects recomp=true but accepts recomp=false at the same generated count.
++        let mut rejected = false;
++        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, _, r| {
++            if r { 1 } else { abi::RESULT_OK }
++        });
++        assert_eq!(code, abi::RESULT_OK);
++        assert!(!recomp);
++        assert!(rejected);
++    }
++
++    #[test]
++    fn null_tags_clear_depth_and_vectors_and_only_seen_extras() {
++        let size = [1920, 1080];
++        let cases: [(bool, bool, &[u32]); 4] = [
++            (false, false, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]),
++            (true, false, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]),
++            (false, true, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_UI_COLOR_AND_ALPHA]),
++            (true, true, &[
++                abi::BUFFER_DEPTH,
++                abi::BUFFER_MOTION_VECTORS,
++                abi::BUFFER_HUDLESS_COLOR,
++                abi::BUFFER_UI_COLOR_AND_ALPHA,
++            ]),
++        ];
++        for (hudless_seen, ui_seen, expected) in cases {
++            let tags = null_tags(size, hudless_seen, ui_seen);
++            assert_eq!(tags.len, expected.len(), "hudless_seen={hudless_seen}, ui_seen={ui_seen}");
++            for (tag, kind) in tags.as_slice().iter().zip(expected.iter().copied()) {
++                assert_eq!(tag.kind, kind, "hudless_seen={hudless_seen}, ui_seen={ui_seen}");
++                assert!(tag.resource.is_null());
++                assert_eq!(tag.extent.width, size[0]);
++                assert_eq!(tag.extent.height, size[1]);
++                assert_eq!(tag.lifecycle, abi::VALID_UNTIL_PRESENT);
++            }
++        }
++    }
++
++    #[test]
++    fn tag_list_keeps_push_order_and_caps_at_four() {
++        let mut tags = TagList::new();
++        let kinds = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA];
++        for kind in kinds {
++            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([64, 32])));
++        }
++        assert_eq!(tags.len, 4);
++        let got: Vec<u32> = tags.as_slice().iter().map(|tag| tag.kind).collect();
++        assert_eq!(got, kinds);
++    }
++
++    #[test]
++    fn tag_list_is_stack_only() {
++        assert_eq!(
++            std::mem::size_of::<TagList>(),
++            4 * std::mem::size_of::<abi::ResourceTag>() + std::mem::size_of::<usize>()
++        );
++    }
+ }

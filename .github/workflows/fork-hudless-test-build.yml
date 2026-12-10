@@ -1,0 +1,77 @@
+# Fork only (never for upstream): builds two larp.exe for a hardware test of
+# the two open upstream pull requests that tag the frame without the
+# interface for Streamline frame generation (MitarKajganic's, head f3befb0,
+# and moistman7's, head 32cd9f6). This branch is v1.3.0 (f2d29fe); each
+# build applies one pull request's whole diff from .github/fork-test/
+# (made by cherry-picking its commits onto v1.3.0, no conflicts), so the
+# test builds match the installed v1.3.0 package.
+name: Fork HUD-less Streamline test builds
+
+on:
+  push:
+    branches: [claude/project-thread-kgurt8]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-hudless-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows release build (${{ matrix.name }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: pr1971-f3befb0
+            patch: pr1971-f3befb0-on-v1.3.0.patch
+          - name: pr3369-32cd9f6
+            patch: pr3369-32cd9f6-on-v1.3.0.patch
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # Printed in play.log's header ("commit ..."), so the launcher can
+      # tell the two builds apart.
+      LARP_COMMIT: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply the pull request's diff
+        shell: bash
+        run: git apply --whitespace=nowarn ".github/fork-test/${{ matrix.patch }}" && git diff --stat
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Streamline and HUD-less unit tests
+        run: cargo test -p larp-gpu --lib -- slfg hudless
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item target/release/larp.exe).Length
+          "${{ matrix.name }} larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath target/release/larp.exe.sha256.txt
+
+      - name: Upload the test larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-${{ matrix.name }}-test
+          path: |
+            target/release/larp.exe
+            target/release/larp.exe.sha256.txt
+          retention-days: 7
+          if-no-files-found: error
