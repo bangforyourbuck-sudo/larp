@@ -1,0 +1,147 @@
+# Fork only (never for upstream): builds upstream larpcity/larp pull request
+# 4396's exact head and its exact base (its merge base with main) as
+# diagnostics builds, for an in-game A/B on one PC. The upstream commits are
+# checked out as they are; nothing is added on top. Diagnostics builds are
+# needed for the debug line "console instructions" (memory_queries).
+name: Fork PR 4396 A/B builds
+
+on:
+  push:
+    branches: [claude/project-thread-a8llvj]
+    paths: [.github/workflows/fork-pr4396-ab-build.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr4396-ab-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Diagnostics build (${{ matrix.side }})
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: 948acdd916580865f7fd1643e3979dc3b806519c
+          - side: head
+            sha: 0a8196d3aea2e893f0458f98989fa7be9d409c25
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+
+      - name: Confirm the checked-out commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git status --porcelain
+          git log -1 --format='%H %s'
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: pr4396-${{ matrix.side }}
+
+      # The log's first line names the commit; set it so a checkout's line
+      # endings can never make it read "-dirty".
+      - name: Build the diagnostics binary
+        shell: bash
+        run: |
+          export LARP_COMMIT="$(echo '${{ matrix.sha }}' | cut -c1-12)"
+          cargo build --profile diag -p larp --features diagnostics
+
+      - name: Stage the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item target/diag/larp.exe, target/diag/larp.pdb out/
+          Copy-Item -Recurse target/shader-replace out/shader-replace
+          $hash = (Get-FileHash out/larp.exe -Algorithm SHA256).Hash
+          $size = (Get-Item out/larp.exe).Length
+          "${{ matrix.side }} ${{ matrix.sha }}: larp.exe SHA-256 $hash, $size bytes" | Tee-Object -FilePath out/larp.exe.sha256.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: side-${{ matrix.side }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  tests:
+    name: Loader unit tests (${{ matrix.side }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: 948acdd916580865f7fd1643e3979dc3b806519c
+          - side: head
+            sha: 0a8196d3aea2e893f0458f98989fa7be9d409c25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pr4396-tests-${{ matrix.side }}
+      # The region-change tests skip on a processor that has clzero.
+      - name: Runner processor
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+      # All loader library tests: on the head they include the pull
+      # request's Windows region-change tests (clzero_region_change_tests).
+      - name: Loader library tests
+        run: cargo test -p larp-loader --lib -- --nocapture
+      - name: clzero tests (diagnostics)
+        run: cargo test -p larp-loader --lib --features diagnostics clzero -- --nocapture
+      - name: console_insn tests (diagnostics)
+        run: cargo test -p larp-loader --lib --features diagnostics console_insn
+
+  bundle:
+    name: One zip with both builds
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: pr4396-ab
+      - name: Name the folders
+        run: |
+          cd pr4396-ab
+          mv side-base base
+          mv side-head head
+          cat base/larp.exe.sha256.txt head/larp.exe.sha256.txt | tee checksums.txt
+          # The pull request changes no shader: both builds compile the same
+          # replacement shaders. Keep one set, beside both.
+          diff -r base/shader-replace head/shader-replace
+          mv base/shader-replace shader-replace
+          rm -r head/shader-replace
+          echo "shader-replace: $(ls shader-replace | wc -l) files" | tee -a checksums.txt
+          ls -lR
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr4396-ab-builds
+          path: pr4396-ab
+          retention-days: 7
+          if-no-files-found: error
