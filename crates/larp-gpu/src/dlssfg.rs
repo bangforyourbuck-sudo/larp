@@ -1297,14 +1297,16 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
-    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    /// Closed-loop pacer that puts each picture still waiting at its share of
+    /// the next frame's graphics work on the single graphics queue
+    /// (`LARP_FG_MIDFRAME`).
     mid: Midframe,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// Whether single-queue GPU-work pacing is enabled for frame generation
 /// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
 /// unset defaults to on under Wine/Proton where drivers such as RADV expose a
 /// single graphics queue, and off on native Windows).
@@ -1317,30 +1319,69 @@ fn midframe_on() -> bool {
     })
 }
 
+/// The fewest graphics command lists a frame needs for each picture that
+/// waits before the pictures are placed among the next frame's lists (fewer:
+/// a menu or a load, which the CPU timer paces).
+const MIDFRAME_LISTS_PER_PICTURE: f64 = 4.0;
+
+/// The most fence observations kept while the card has not reached them:
+/// four frames' pictures at 6x.
+const MIDFRAME_OBSERVED: usize = 4 * (MOST_GENERATED as usize + 1);
+
 struct Midframe {
     prev_lists: f64,
-    split_frac: f64,
-    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
-    observe: VecDeque<(u64, bool, bool)>,
-    last_gpu_gen: Option<Instant>,
-    last_gpu_kept: Option<Instant>,
-    last_dt_gen_to_kept: Option<(f64, bool)>,
+    /// For each picture shown after the first generated one (the other
+    /// generated ones, then the title's own: one at 2x, three at 4x), the
+    /// share of the next frame's graphics command lists after which it is put
+    /// on the queue; ascending, self-calibrated from when the card finishes
+    /// the pictures.
+    splits: Vec<f64>,
+    /// This frame's injection points (command-list counts), one for each of
+    /// `splits`, and which of them comes next.
+    targets: Vec<usize>,
+    next: usize,
+    /// Pending GPU fence observations: `(fence_value, place, was_injected)`;
+    /// place 0 is the first generated picture, `splits.len()` the title's own.
+    observe: VecDeque<(u64, usize, bool)>,
+    /// When the card finished each place of the cycle under way (place 0
+    /// first), and whether that picture was injected.
+    cycle: Vec<(Instant, bool)>,
+}
+
+/// Even shares of a frame for the `each` pictures shown after its first
+/// generated one: 1/2 at 2x; 1/4, 2/4 and 3/4 at 4x.
+fn even_splits(each: usize) -> Vec<f64> {
+    (1..=each).map(|k| k as f64 / (each + 1) as f64).collect()
+}
+
+/// Keeps the splits inside the frame and in order: at 2x within 0.10 to 0.90
+/// of it; with more pictures within 0.05 to 0.95, at least 0.05 apart.
+fn clamp_splits(splits: &mut [f64]) {
+    let n = splits.len();
+    let (lo, hi, gap) = if n == 1 { (0.10, 0.90, 0.0) } else { (0.05, 0.95, 0.05) };
+    for (k, split) in splits.iter_mut().enumerate() {
+        *split = split.clamp(lo + gap * k as f64, hi - gap * (n - 1 - k) as f64);
+    }
+    for k in 1..n {
+        splits[k] = splits[k].max(splits[k - 1] + gap);
+    }
 }
 
 impl Midframe {
     fn new() -> Self {
         Self {
             prev_lists: 0.0,
-            split_frac: 0.50,
+            splits: even_splits(1),
+            targets: Vec::new(),
+            next: 0,
             observe: VecDeque::new(),
-            last_gpu_gen: None,
-            last_gpu_kept: None,
-            last_dt_gen_to_kept: None,
+            cycle: Vec::new(),
         }
     }
 
     /// Updates smoothed command-list count from the completed frame and returns
-    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    /// the next frame's first injection threshold (0 when midframe pacing should
+    /// not arm). A count other than the last starts again from even splits.
     fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
         if prev > 0 {
             self.prev_lists = if self.prev_lists == 0.0 {
@@ -1349,60 +1390,93 @@ impl Midframe {
                 self.prev_lists * 0.85 + prev as f64 * 0.15
             };
         }
-        if each == 1 && self.prev_lists >= 4.0 {
-            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
-        } else {
-            0
+        let each = each as usize;
+        if each != 0 && each != self.splits.len() {
+            self.splits = even_splits(each);
+            self.cycle.clear();
+        }
+        self.targets.clear();
+        self.next = 0;
+        if each == 0 || self.prev_lists < MIDFRAME_LISTS_PER_PICTURE * each as f64 {
+            return 0;
+        }
+        let lists = self.prev_lists;
+        let mut last = 0;
+        for &split in &self.splits {
+            let target = ((lists * split).round().clamp(1.0, lists) as usize).max(last + 1);
+            self.targets.push(target);
+            last = target;
+        }
+        self.targets[0]
+    }
+
+    /// The injection threshold after the one just met (0 when none is left).
+    fn take_target(&mut self) -> usize {
+        self.next += 1;
+        self.targets.get(self.next).copied().unwrap_or(0)
+    }
+
+    /// Where `shown` goes among a frame's pictures: 0 the first generated one,
+    /// the title's own last.
+    fn place(&self, shown: Shown) -> usize {
+        match shown {
+            Shown::Generated(i) => i,
+            Shown::Kept => self.splits.len(),
         }
     }
 
-    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
-        if self.observe.len() >= 12 {
+    fn push_observe(&mut self, fence: u64, place: usize, injected: bool) {
+        if self.observe.len() >= MIDFRAME_OBSERVED {
             self.observe.pop_front();
         }
-        self.observe.push_back((fence, is_gen, injected));
+        self.observe.push_back((fence, place, injected));
     }
 
-    /// Records one completed GPU present timestamp and nudges `split_frac` so
-    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
-    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
-        if is_gen {
-            if let Some(t_kept) = self.last_gpu_kept {
-                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
-                if (0.1..=150.0).contains(&dt2)
-                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
-                    && was_injected
-                {
-                    let total = dt1 + dt2;
-                    if (4.0..=150.0).contains(&total) {
-                        let ratio = dt1 / total;
-                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
-                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
-                    }
-                }
+    /// Records one completed GPU present timestamp. When the next frame's first
+    /// generated picture completes a cycle in which every later picture was
+    /// injected, nudges each split so the steps between the pictures converge
+    /// to equal shares of the cycle (at 2x: `Gen -> Kept` and `Kept -> Gen`
+    /// 50/50).
+    fn record_gpu_completion(&mut self, now: Instant, place: usize, injected: bool) {
+        let each = self.splits.len();
+        if place != 0 {
+            if place == self.cycle.len() && place <= each {
+                self.cycle.push((now, injected));
+            } else {
+                // A picture missing or out of turn: this cycle does not count.
+                self.cycle.clear();
             }
-            self.last_gpu_gen = Some(now);
-        } else {
-            if let Some(t_gen) = self.last_gpu_gen {
-                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
-                if (0.1..=150.0).contains(&dt1) {
-                    self.last_dt_gen_to_kept = Some((dt1, injected));
-                }
-            }
-            self.last_gpu_kept = Some(now);
+            return;
         }
+        if self.cycle.len() == each + 1 && self.cycle[1..].iter().all(|&(_, injected)| injected) {
+            let ms = |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f64() * 1e3;
+            let t0 = self.cycle[0].0;
+            let total = ms(t0, now);
+            let steps_valid = self.cycle.windows(2).all(|w| (0.1..=150.0).contains(&ms(w[0].0, w[1].0)))
+                && (0.1..=150.0).contains(&ms(self.cycle[each].0, now));
+            if steps_valid && (4.0..=150.0).contains(&total) {
+                for k in 1..=each {
+                    let share = ms(t0, self.cycle[k].0) / total;
+                    let err = (share - k as f64 / (each + 1) as f64).clamp(-0.20, 0.20);
+                    self.splits[k - 1] -= 0.10 * err;
+                }
+                clamp_splits(&mut self.splits);
+            }
+        }
+        self.cycle.clear();
+        self.cycle.push((now, injected));
     }
 
     fn drain_completed(&mut self, fence: &ID3D12Fence) {
         // SAFETY: our fence.
         let done = unsafe { fence.GetCompletedValue() };
         let now = Instant::now();
-        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+        while let Some(&(val, place, injected)) = self.observe.front() {
             if done < val {
                 break;
             }
             self.observe.pop_front();
-            self.record_gpu_completion(now, is_gen, injected);
+            self.record_gpu_completion(now, place, injected);
         }
     }
 }
@@ -1415,10 +1489,12 @@ impl Drop for Presenting {
 
 /// Called on the graphics submission thread right after a batch of `n_lists`
 /// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
-/// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
-/// crosses the self-calibrated GPU-work midpoint, injects `Kept(N)` directly
-/// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
-/// GPU frame evenly on a single graphics queue.
+/// When `LARP_FG_MIDFRAME` is active and Frame N's pictures still wait while
+/// Frame N+1 crosses the next self-calibrated share of its GPU work, injects
+/// the next of them directly onto `GRAPHICS`, so that the generated pictures
+/// and `Kept(N)` split the GPU frame evenly on a single graphics queue (at
+/// 2x: `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)`). One picture per batch:
+/// a batch that crosses two thresholds leaves the second for the next batch.
 pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if !midframe_on() || n_lists == 0 {
         return;
@@ -1437,13 +1513,23 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if target == 0 || total < target {
         return;
     }
-    MIDFRAME_TARGET.store(0, Release);
+    let next = p.mid.take_target();
+    MIDFRAME_TARGET.store(if p.waiting.len() > 1 { next } else { 0 }, Release);
     if let Some((_, shown)) = p.waiting.pop_front() {
-        p.anchor = None;
+        // What still waits stays on the GPU-work schedule: its times become
+        // the pause/stall safety net only, as `pacer` sets them once the
+        // first generated picture is made.
+        if let Some((_, since)) = p.anchor.take() {
+            let safety = since + p.interval.mul_f32(1.5);
+            for (at, _) in p.waiting.iter_mut() {
+                *at = safety;
+            }
+        }
+        let place = p.mid.place(shown);
         let before = p.sent;
         p.show(host, shown);
         if p.sent > before {
-            p.mid.push_observe(p.sent, false, true);
+            p.mid.push_observe(p.sent, place, true);
         }
         drop(presenting);
         WAITING.notify_one();
@@ -2577,7 +2663,7 @@ pub(crate) fn present(
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
         if p.sent > before {
-            p.mid.push_observe(p.sent, true, false);
+            p.mid.push_observe(p.sent, 0, false);
             MIDFRAME_TARGET.store(target, Release);
         } else {
             MIDFRAME_TARGET.store(0, Release);
@@ -2719,12 +2805,12 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        let before = p.sent;
+                        let (before, place) = (p.sent, p.mid.place(shown));
                         p.show(host, shown);
                         if midframe_on() {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before {
-                                p.mid.push_observe(p.sent, false, false);
+                                p.mid.push_observe(p.sent, place, false);
                             }
                         }
                     }
@@ -3275,55 +3361,249 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe};
+    use super::{Duration, Instant, Midframe, Shown, clamp_splits, even_splits};
+
+    /// One frame's pictures finishing on the card `at` milliseconds after its
+    /// first generated one (the last entry: the next frame's first generated
+    /// one), each later picture injected or not as `injected` says.
+    fn cycle(mid: &mut Midframe, t: &mut Instant, at: &[u64], injected: bool) {
+        let start = *t;
+        for (k, &ms) in at.iter().enumerate() {
+            *t = start + Duration::from_millis(ms);
+            if k + 1 == at.len() {
+                mid.record_gpu_completion(*t, 0, false);
+            } else {
+                mid.record_gpu_completion(*t, k + 1, injected);
+            }
+        }
+    }
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
         let mut mid = Midframe::new();
         let mut t = Instant::now();
-        mid.record_gpu_completion(t, true, false);
+        mid.record_gpu_completion(t, 0, false);
         // Simulate Kept consistently finishing too late (20 ms after Gen, 5 ms before next Gen).
         for _ in 0..10 {
             t += Duration::from_millis(20);
-            mid.record_gpu_completion(t, false, true);
+            mid.record_gpu_completion(t, 1, true);
             t += Duration::from_millis(5);
-            mid.record_gpu_completion(t, true, false);
+            mid.record_gpu_completion(t, 0, false);
         }
-        assert!(mid.split_frac < 0.35, "split_frac should move earlier when Kept lands late: {}", mid.split_frac);
-        assert!(mid.split_frac >= 0.10, "split_frac must stay clamped >= 0.10");
+        assert!(mid.splits[0] < 0.35, "split should move earlier when Kept lands late: {}", mid.splits[0]);
+        assert!(mid.splits[0] >= 0.10, "split must stay clamped >= 0.10");
 
         // Now simulate Kept consistently finishing too early (4 ms after Gen, 21 ms before next Gen).
-        let before = mid.split_frac;
+        let before = mid.splits[0];
         for _ in 0..40 {
             t += Duration::from_millis(4);
-            mid.record_gpu_completion(t, false, true);
+            mid.record_gpu_completion(t, 1, true);
             t += Duration::from_millis(21);
-            mid.record_gpu_completion(t, true, false);
+            mid.record_gpu_completion(t, 0, false);
         }
-        assert!(mid.split_frac > before + 0.30, "split_frac should move later when Kept lands early: {}", mid.split_frac);
-        assert!(mid.split_frac <= 0.90, "split_frac must stay clamped <= 0.90");
+        assert!(mid.splits[0] > before + 0.30, "split should move later when Kept lands early: {}", mid.splits[0]);
+        assert!(mid.splits[0] <= 0.90, "split must stay clamped <= 0.90");
+    }
+
+    /// At 2x one cycle moves the split by exactly what the 2x-only pacer's
+    /// rule gave: a tenth of the error of `Gen -> Kept` over the whole cycle,
+    /// the error within a fifth.
+    #[test]
+    fn midframe_2x_step_is_a_tenth_of_the_share_error() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, 0, false);
+        cycle(&mut mid, &mut t, &[15, 25], true);
+        assert!((mid.splits[0] - (0.50 - 0.10 * (15.0 / 25.0 - 0.50))).abs() < 1e-9, "{}", mid.splits[0]);
+        let mut mid = Midframe::new();
+        mid.record_gpu_completion(t, 0, false);
+        cycle(&mut mid, &mut t, &[24, 25], true);
+        assert!((mid.splits[0] - (0.50 - 0.10 * 0.20)).abs() < 1e-9, "the error counts up to a fifth: {}", mid.splits[0]);
     }
 
     #[test]
     fn midframe_ignores_timer_frames_for_split_adjustment() {
         let mut mid = Midframe::new();
         let mut t = Instant::now();
-        mid.record_gpu_completion(t, true, false);
+        mid.record_gpu_completion(t, 0, false);
         for _ in 0..10 {
             t += Duration::from_millis(22);
-            mid.record_gpu_completion(t, false, false);
+            mid.record_gpu_completion(t, 1, false);
             t += Duration::from_millis(3);
-            mid.record_gpu_completion(t, true, false);
+            mid.record_gpu_completion(t, 0, false);
         }
-        assert_eq!(mid.split_frac, 0.50, "non-injected timer frames must not alter split_frac");
+        assert_eq!(mid.splits, [0.50], "non-injected timer frames must not alter the split");
     }
 
     #[test]
-    fn midframe_arms_only_for_2x_with_enough_lists() {
+    fn midframe_arms_with_enough_lists_for_each_picture() {
         let mut mid = Midframe::new();
         assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
-        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+        assert_eq!(mid.take_target(), 0, "2x has one injection point");
+
+        // 4x: three pictures wait, at even quarters of the frame's lists.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 3), 50);
+        assert_eq!(mid.targets, [50, 100, 150]);
+        assert_eq!((mid.take_target(), mid.take_target(), mid.take_target()), (100, 150, 0));
+        // Armed again, the points start from the first.
+        assert_eq!(mid.arm_for_next_frame(200, 3), 50);
+        assert_eq!(mid.take_target(), 100);
+
+        // 3x.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(90, 2), 30);
+        assert_eq!(mid.targets, [30, 60]);
+
+        // Too few lists for the pictures that wait: the CPU timer paces.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(11, 3), 0);
+        assert!(mid.targets.is_empty());
+        assert_eq!(mid.take_target(), 0);
+        // Just enough: the points stay distinct and in order.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(12, 3), 3);
+        assert_eq!(mid.targets, [3, 6, 9]);
+        // Frame generation off at this present.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 0), 0);
+    }
+
+    #[test]
+    fn midframe_places_follow_the_order_shown() {
+        let mut mid = Midframe::new();
+        mid.arm_for_next_frame(200, 3);
+        assert_eq!(
+            [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept].map(|s| mid.place(s)),
+            [0, 1, 2, 3]
+        );
+        let mid = Midframe::new();
+        assert_eq!(mid.place(Shown::Kept), 1);
+    }
+
+    #[test]
+    fn midframe_converges_every_split_at_4x() {
+        let mut mid = Midframe::new();
+        mid.arm_for_next_frame(200, 3);
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, 0, false);
+        // The waiting pictures bunch up behind the first (2, 4 and 6 ms into a
+        // 40 ms cycle): every split moves later, in order.
+        for _ in 0..10 {
+            cycle(&mut mid, &mut t, &[2, 4, 6, 40], true);
+        }
+        assert!(mid.splits[0] > 0.40 && mid.splits[1] > 0.65 && mid.splits[2] > 0.90, "{:?}", mid.splits);
+        assert!(mid.splits.windows(2).all(|w| w[1] >= w[0] + 0.05 - 1e-9), "{:?}", mid.splits);
+        assert!(mid.splits[2] <= 0.95 && mid.splits[0] >= 0.05, "{:?}", mid.splits);
+        // Bunched up before the next frame's first (34, 36 and 38 ms): earlier.
+        let before = mid.splits.clone();
+        for _ in 0..40 {
+            cycle(&mut mid, &mut t, &[34, 36, 38, 40], true);
+        }
+        assert!(mid.splits.iter().zip(&before).all(|(now, was)| *now < was - 0.30), "{:?} from {before:?}", mid.splits);
+        assert!(mid.splits[0] >= 0.05 && mid.splits.windows(2).all(|w| w[1] >= w[0] + 0.05 - 1e-9), "{:?}", mid.splits);
+        // Even steps leave the splits where they are.
+        let mut mid = Midframe::new();
+        mid.arm_for_next_frame(200, 3);
+        mid.record_gpu_completion(t, 0, false);
+        for _ in 0..10 {
+            cycle(&mut mid, &mut t, &[10, 20, 30, 40], true);
+        }
+        assert!(mid.splits.iter().zip([0.25, 0.50, 0.75]).all(|(a, b)| (a - b).abs() < 1e-9), "{:?}", mid.splits);
+    }
+
+    #[test]
+    fn midframe_counts_only_whole_injected_cycles() {
+        let mut mid = Midframe::new();
+        mid.arm_for_next_frame(200, 3);
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, 0, false);
+        // One picture of the cycle shown by the timer.
+        for _ in 0..5 {
+            t += Duration::from_millis(2);
+            mid.record_gpu_completion(t, 1, true);
+            t += Duration::from_millis(2);
+            mid.record_gpu_completion(t, 2, false);
+            t += Duration::from_millis(2);
+            mid.record_gpu_completion(t, 3, true);
+            t += Duration::from_millis(34);
+            mid.record_gpu_completion(t, 0, false);
+        }
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        // A picture let go (never shown): the cycle has a place missing.
+        for _ in 0..5 {
+            t += Duration::from_millis(2);
+            mid.record_gpu_completion(t, 1, true);
+            t += Duration::from_millis(4);
+            mid.record_gpu_completion(t, 3, true);
+            t += Duration::from_millis(34);
+            mid.record_gpu_completion(t, 0, false);
+        }
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        // The title's own picture shown at the next present (not observed).
+        for _ in 0..5 {
+            cycle(&mut mid, &mut t, &[2, 4, 40], true);
+        }
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        // A stall inside the cycle (a step over 150 ms).
+        cycle(&mut mid, &mut t, &[2, 4, 6, 200], true);
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        // And a whole cycle after all that counts again.
+        cycle(&mut mid, &mut t, &[2, 4, 6, 40], true);
+        assert!(mid.splits[0] > 0.25, "{:?}", mid.splits);
+    }
+
+    #[test]
+    fn midframe_starts_from_even_splits_when_the_count_changes() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, 0, false);
+        for _ in 0..10 {
+            cycle(&mut mid, &mut t, &[20, 25], true);
+        }
+        assert!(mid.splits[0] < 0.50);
+        // 2x to 4x: three even splits, and the half-seen 2x cycle is let go.
+        mid.arm_for_next_frame(200, 3);
+        assert_eq!(mid.splits, [0.25, 0.50, 0.75]);
+        assert!(mid.cycle.is_empty());
+        // The same count again keeps what was learnt.
+        mid.record_gpu_completion(t, 0, false);
+        for _ in 0..10 {
+            cycle(&mut mid, &mut t, &[2, 4, 6, 40], true);
+        }
+        let learnt = mid.splits.clone();
+        mid.arm_for_next_frame(200, 3);
+        assert_eq!(mid.splits, learnt);
+        // Back to 2x.
+        mid.arm_for_next_frame(200, 1);
+        assert_eq!(mid.splits, [0.50]);
+        // A present with frame generation off between keeps them.
+        mid.arm_for_next_frame(200, 0);
+        assert_eq!(mid.splits, [0.50]);
+    }
+
+    #[test]
+    fn midframe_splits_stay_in_the_frame_and_in_order() {
+        assert_eq!(even_splits(1), [0.50]);
+        assert_eq!(even_splits(2), [1.0 / 3.0, 2.0 / 3.0]);
+        assert_eq!(even_splits(5).len(), 5);
+        let mut one = [0.97];
+        clamp_splits(&mut one);
+        assert_eq!(one, [0.90]);
+        let mut one = [0.01];
+        clamp_splits(&mut one);
+        assert_eq!(one, [0.10]);
+        let mut three = [0.99, 0.99, 0.99];
+        clamp_splits(&mut three);
+        assert!(three.iter().zip([0.85, 0.90, 0.95]).all(|(a, b)| (a - b).abs() < 1e-9), "{three:?}");
+        let mut three = [0.0, 0.0, 0.0];
+        clamp_splits(&mut three);
+        assert!(three.iter().zip([0.05, 0.10, 0.15]).all(|(a, b)| (a - b).abs() < 1e-9), "{three:?}");
+        let mut three = [0.50, 0.40, 0.45];
+        clamp_splits(&mut three);
+        assert!(three.windows(2).all(|w| w[1] >= w[0] + 0.05 - 1e-9), "{three:?}");
     }
 }
