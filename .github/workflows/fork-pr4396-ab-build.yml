@@ -116,10 +116,35 @@ jobs:
         run: cargo test -p larp-loader --lib --features diagnostics clzero -- --nocapture
       - name: console_insn tests (diagnostics)
         run: cargo test -p larp-loader --lib --features diagnostics console_insn
+      # The runner has clzero, so the region-change tests check nothing
+      # here. Keep the head's test program for one run on an Intel PC.
+      - name: Keep the loader test program (head)
+        if: matrix.side == 'head'
+        shell: pwsh
+        run: |
+          $exe = (cargo test -p larp-loader --lib --no-run --message-format=json |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -First 1).executable
+          if (-not $exe) { throw "no test program" }
+          New-Item -ItemType Directory unit | Out-Null
+          Copy-Item $exe unit/larp-loader-tests-0a8196d.exe
+          & unit/larp-loader-tests-0a8196d.exe clzero --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+          $hash = (Get-FileHash unit/larp-loader-tests-0a8196d.exe -Algorithm SHA256).Hash
+          "larp-loader tests at ${{ matrix.sha }}: SHA-256 $hash" | Tee-Object -FilePath unit/larp-loader-tests.sha256.txt
+      - name: Upload the test program (head)
+        if: matrix.side == 'head'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-head
+          path: unit/
+          retention-days: 7
+          if-no-files-found: error
 
   bundle:
     name: One zip with both builds
-    needs: build
+    needs: [build, tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -130,7 +155,8 @@ jobs:
           cd pr4396-ab
           mv side-base base
           mv side-head head
-          cat base/larp.exe.sha256.txt head/larp.exe.sha256.txt | tee checksums.txt
+          mv unit-head unit
+          cat base/larp.exe.sha256.txt head/larp.exe.sha256.txt unit/larp-loader-tests.sha256.txt | tee checksums.txt
           # The pull request changes no shader: both builds compile the same
           # replacement shaders. Keep one set, beside both.
           diff -r base/shader-replace head/shader-replace
