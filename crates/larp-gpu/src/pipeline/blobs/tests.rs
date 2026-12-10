@@ -623,3 +623,71 @@ fn a_pipelines_folder_that_cannot_be_read_deletes_nothing() {
     let scratch = Scratch::new();
     assert_eq!(remove_older_drivers(&scratch.0.join("missing"), A), (0, 0));
 }
+
+#[test]
+fn the_stores_own_file_names_are_the_ones_its_writer_writes() {
+    let entry = path_of(Path::new("folder"), PSO);
+    let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(is_entry_file(&name(&entry)));
+    assert!(is_entry_file(&name(&tmp_path(&entry))));
+    let digits = &PSO[2..];
+    for other in [
+        digits.to_uppercase(),
+        PSO[3..].to_owned(),
+        PSO[1..].to_owned(),
+        format!("{digits}.tmp"),
+        format!("{digits}..tmp"),
+        format!("{digits}.x.tmp"),
+        format!("{digits}.12.tmp.bak"),
+        format!("{digits}x"),
+        format!("{}é", &digits[..29]),
+    ] {
+        assert!(!is_entry_file(&other), "{other} is not an entry's file");
+    }
+}
+
+#[test]
+fn an_older_drivers_folder_with_anything_not_the_stores_is_kept_whole() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let digits = &PSO[2..];
+    // All the store's: an entry, its temporary file, an empty two-digit
+    // folder and the warm manifest's files.
+    let owned = folder_of(root, WindowsIdentity { driver: 1, ..A }, 10);
+    fs::write(tmp_path(&path_of(&owned, PSO)), b"12345").unwrap();
+    fs::create_dir_all(owned.join("ff")).unwrap();
+    fs::write(owned.join("warm-manifest-v1.bin"), b"1234567").unwrap();
+    fs::write(owned.join("warm-manifest-v1.4242.tmp"), b"123").unwrap();
+    // Each with an entry and one thing that is not the store's.
+    let foreign: [(&str, bool); 9] = [
+        ("notes.txt", false),
+        ("01/readme.txt", false),
+        ("01/sub", true),
+        ("zz", true),
+        ("AB", true),
+        ("abc", true),
+        ("ab", false),
+        // Not beside the entry: Windows would take it for the entry's name.
+        (&format!("02/{}", digits.to_uppercase()), false),
+        (&format!("01/{digits}.tmp"), false),
+    ];
+    let mut kept = Vec::new();
+    for (driver, (path, is_dir)) in (2..).zip(foreign) {
+        let folder = folder_of(root, WindowsIdentity { driver, ..A }, 10);
+        let other = folder.join(path);
+        if is_dir {
+            fs::create_dir_all(&other).unwrap();
+        } else {
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(&other, b"not the store's").unwrap();
+        }
+        kept.push(path_of(&folder, PSO));
+        kept.push(other);
+    }
+
+    assert_eq!(remove_older_drivers(root, WindowsIdentity { driver: 100, ..A }), (1, 25));
+    assert!(!owned.exists(), "a folder of the store's files alone must be deleted");
+    for path in &kept {
+        assert!(path.exists(), "{} must be kept", path.display());
+    }
+}
